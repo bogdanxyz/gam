@@ -35,6 +35,7 @@ type Engine struct {
 	Tokens    TokenSource
 	NewClient func(config.Account, hosts.TokenFunc) hosts.Client
 	ScanDepth int
+	Save      func() error // writes Cfg back to disk; nil in tests
 
 	mu      sync.Mutex
 	repos   map[string][]hosts.Repo // account ID → repos

@@ -160,7 +160,7 @@ func (e *Engine) CreateMirror(ctx context.Context, r hosts.Repo, acctID string) 
 		return hosts.Repo{}, BatchResult{}, fmt.Errorf("unknown account %s", acctID)
 	}
 	nr, err := e.NewClient(a, e.tokenFunc(a)).CreateRepo(ctx, hosts.NewRepo{
-		Name: r.Name, Private: r.Private, Description: "Mirror of " + r.Key,
+		Name: r.Name, Private: e.Cfg.MirrorPrivate(r.Private), Description: "Mirror of " + r.Key,
 	})
 	if err != nil {
 		return hosts.Repo{}, BatchResult{}, err
@@ -451,3 +451,33 @@ func (e *Engine) Logf(format string, args ...any) {
 
 // LogPath is where Logf writes.
 func (e *Engine) LogPath() string { return filepath.Join(e.CacheDir, "gam.log") }
+
+// SetPrivate changes r's visibility on its host and updates the cache.
+func (e *Engine) SetPrivate(ctx context.Context, r hosts.Repo, private bool) error {
+	a, ok := e.account(r.AccountID)
+	if !ok {
+		return fmt.Errorf("unknown account %s", r.AccountID)
+	}
+	if err := e.NewClient(a, e.tokenFunc(a)).SetPrivate(ctx, r, private); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	rs := e.repos[r.AccountID]
+	for i := range rs {
+		if rs[i].Key == r.Key {
+			rs[i].Private = private
+			e.byKey[r.Key] = rs[i]
+		}
+	}
+	e.saveCacheLocked()
+	return nil
+}
+
+// SaveConfig persists e.Cfg (set by the program; a no-op in tests).
+func (e *Engine) SaveConfig() error {
+	if e.Save == nil {
+		return nil
+	}
+	return e.Save()
+}

@@ -65,6 +65,23 @@ type Config struct {
 	Local     map[string]string `toml:"local"`               // repo key → clone path
 	Ignore    []string          `toml:"ignore,omitempty"`    // glob patterns on repo keys to hide
 	CloneDir  string            `toml:"clone_dir,omitempty"` // where `c` clones to (default: first scan root)
+
+	// Settings (also editable from the TUI with S).
+	ShowHidden       bool   `toml:"show_hidden,omitempty"`       // show archived repos and forks by default
+	FetchOnStart     bool   `toml:"fetch_on_start,omitempty"`    // fetch every repo when gam opens
+	HideHints        bool   `toml:"hide_hints,omitempty"`        // hide the hotkey legend
+	MirrorVisibility string `toml:"mirror_visibility,omitempty"` // "" (same as source) | private | public
+}
+
+// MirrorPrivate decides the visibility of a new mirror of a repo.
+func (c *Config) MirrorPrivate(sourcePrivate bool) bool {
+	switch c.MirrorVisibility {
+	case "private":
+		return true
+	case "public":
+		return false
+	}
+	return sourcePrivate
 }
 
 // Ignored reports whether a repo key matches one of the ignore patterns.

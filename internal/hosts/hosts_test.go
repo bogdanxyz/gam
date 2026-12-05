@@ -143,3 +143,24 @@ func TestBranchURL(t *testing.T) {
 		t.Fatal(r.BranchURL(config.KindGitLab, "main"))
 	}
 }
+
+func TestSetPrivate(t *testing.T) {
+	var method, path string
+	var body map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method, path = r.Method, r.URL.EscapedPath()
+		json.NewDecoder(r.Body).Decode(&body)
+		fmt.Fprint(w, `{}`)
+	}))
+	defer srv.Close()
+	repo := Repo{Path: "alice/sub/proj"}
+	New(config.Account{Kind: config.KindGitLab, BaseURL: srv.URL}, tok, srv.Client()).SetPrivate(context.Background(), repo, true)
+	if method != http.MethodPut || path != "/api/v4/projects/alice%2Fsub%2Fproj" || body["visibility"] != "private" {
+		t.Fatalf("gitlab: %s %s %v", method, path, body)
+	}
+	repo.Path = "alice/foo"
+	New(config.Account{Kind: config.KindGitHub, BaseURL: srv.URL}, tok, srv.Client()).SetPrivate(context.Background(), repo, false)
+	if method != http.MethodPatch || path != "/api/v3/repos/alice/foo" || body["private"] != false {
+		t.Fatalf("github: %s %s %v", method, path, body)
+	}
+}

@@ -61,6 +61,7 @@ type Client interface {
 	WhoAmI(ctx context.Context) (string, error)
 	ListRepos(ctx context.Context) ([]Repo, error)
 	CreateRepo(ctx context.Context, r NewRepo) (Repo, error)
+	SetPrivate(ctx context.Context, r Repo, private bool) error
 }
 
 // TokenFunc returns a current access token.
@@ -399,4 +400,28 @@ func (g *gitea) CreateRepo(ctx context.Context, n NewRepo) (Repo, error) {
 		return Repo{}, err
 	}
 	return r.repo(g.acct.Host(), g.acct.ID), nil
+}
+
+// ---- visibility -------------------------------------------------------------
+
+func (g *github) SetPrivate(ctx context.Context, r Repo, private bool) error {
+	_, err := g.do(ctx, http.MethodPatch, g.api+"/repos/"+r.Path, map[string]any{"private": private}, nil)
+	return err
+}
+
+func (g *gitlab) SetPrivate(ctx context.Context, r Repo, private bool) error {
+	vis := "public"
+	if private {
+		vis = "private"
+	}
+	_, err := g.do(ctx, http.MethodPut, g.api+"/projects/"+url.PathEscape(r.Path), map[string]any{"visibility": vis}, nil)
+	if errors.Is(err, ErrForbidden) {
+		return fmt.Errorf("%w — GitLab needs a token with the `api` scope to change visibility (or change it in the project settings)", err)
+	}
+	return err
+}
+
+func (g *gitea) SetPrivate(ctx context.Context, r Repo, private bool) error {
+	_, err := g.do(ctx, http.MethodPatch, g.api+"/repos/"+r.Path, map[string]any{"private": private}, nil)
+	return err
 }

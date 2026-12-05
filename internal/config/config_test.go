@@ -58,3 +58,14 @@ func TestIgnoreAndCloneRoot(t *testing.T) {
 		t.Fatal(c.CloneRoot())
 	}
 }
+
+func TestMirrorPrivate(t *testing.T) {
+	c := &Config{}
+	if !c.MirrorPrivate(true) || c.MirrorPrivate(false) {
+		t.Fatal("default should follow the source")
+	}
+	c.MirrorVisibility = "private"
+	if !c.MirrorPrivate(false) {
+		t.Fatal("private setting ignored")
+	}
+}

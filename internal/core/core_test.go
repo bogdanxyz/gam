@@ -32,6 +32,14 @@ func (f fakeClient) WhoAmI(context.Context) (string, error) { return "alice", ni
 func (f fakeClient) ListRepos(context.Context) ([]hosts.Repo, error) {
 	return f.w.repos[f.acct.ID], nil
 }
+func (f fakeClient) SetPrivate(_ context.Context, r hosts.Repo, private bool) error {
+	for i, x := range f.w.repos[f.acct.ID] {
+		if x.Key == r.Key {
+			f.w.repos[f.acct.ID][i].Private = private
+		}
+	}
+	return nil
+}
 func (f fakeClient) CreateRepo(_ context.Context, n hosts.NewRepo) (hosts.Repo, error) {
 	r := testgit.New(f.t)
 	rp := repo(f.acct, n.Name, r)

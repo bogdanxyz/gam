@@ -100,6 +100,9 @@ file `~/.config/gam/config.toml` never contains them.
 gam
 ```
 
+The keys that work for the selected row are always listed at the bottom of
+the screen (hide the list in settings). Press `?` for all of them.
+
 **Moving around**
 
 | Key | Action |
@@ -114,6 +117,7 @@ gam
 | `d` | **details**: the commits that differ from the mirror and your clone, plus recent history |
 | `o` / `y` | open in the browser / copy the clone URL |
 | `e` | show the error on a row marked `✗` or `!` |
+| `S` | **settings**: show hidden repos, fetch on start, hotkey legend, new-mirror visibility, clone folder, scanned folders, which repos each account lists |
 | `?` / `q` | help / quit |
 
 **Changing things.** Every action shows a confirm dialog first, and gam only
@@ -129,6 +133,7 @@ ever fast-forwards.
 | `c` | **clone** into `clone_dir` over HTTPS, authenticated through gam (no SSH key needed) |
 | `b` | create a **new branch** on the remote from the selected one |
 | `D` | **delete** the remote branch. Never the default branch; warns about commits not on it |
+| `v` | make the repo **private or public** (each repo row says which it is) |
 
 ### Badges
 
@@ -165,6 +170,7 @@ gam clone dotfiles
 gam branch gma@main release/1.0
 gam delete-branch gma@old-experiment
 gam open gma@main
+gam visibility gma private
 gam doctor                            # check tools, tokens and SSH keys
 ```
 

@@ -33,6 +33,14 @@ func (f fakeClient) WhoAmI(context.Context) (string, error) { return "alice", ni
 func (f fakeClient) ListRepos(context.Context) ([]hosts.Repo, error) {
 	return f.repos[f.acct.ID], nil
 }
+func (f fakeClient) SetPrivate(_ context.Context, r hosts.Repo, private bool) error {
+	for i, x := range f.repos[f.acct.ID] {
+		if x.Key == r.Key {
+			f.repos[f.acct.ID][i].Private = private
+		}
+	}
+	return nil
+}
 func (f fakeClient) CreateRepo(_ context.Context, n hosts.NewRepo) (hosts.Repo, error) {
 	if f.made == nil {
 		return hosts.Repo{}, errors.New("not supported in this fake")
@@ -366,4 +374,75 @@ func mustRepo(t *testing.T, e *core.Engine, key string) hosts.Repo {
 		t.Fatalf("no repo %s", key)
 	}
 	return r
+}
+
+func TestLegendShowsKeysForSelection(t *testing.T) {
+	e, _, _ := setup(t)
+	m := start(t, e)
+	m = goTo(t, m, repoRow, ghAcct.ID, "")
+	m = press(t, m, "enter")
+	m = goTo(t, m, branchRow, ghAcct.ID, "main")
+	s := screen(m)
+	for _, want := range []string{" p  push", " u  pull", " d  details", " S  settings", " q  quit"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("legend lacks %q:\n%s", want, s)
+		}
+	}
+	m = goTo(t, m, repoRow, ghAcct.ID, "")
+	if s := screen(m); !strings.Contains(s, " v  private/public") || !strings.Contains(s, " s  sync") {
+		t.Errorf("repo legend wrong:\n%s", s)
+	}
+}
+
+func TestToggleVisibility(t *testing.T) {
+	e, _, _ := setup(t)
+	m := start(t, e)
+	m = goTo(t, m, repoRow, ghAcct.ID, "")
+	if !strings.Contains(screen(m), "alice/foo public") {
+		t.Fatalf("visibility tag missing:\n%s", screen(m))
+	}
+	m = press(t, m, "v")
+	if m.modal != confirmModal || !strings.Contains(screen(m), "private") {
+		t.Fatalf("no confirm:\n%s", screen(m))
+	}
+	m = press(t, m, "y")
+	if r := mustRepo(t, e, "github.com:alice/foo"); !r.Private {
+		t.Fatalf("not private; status=%q", m.status)
+	}
+	m = press(t, m, "v") // back to public: destructive dialog
+	if !m.confirm.danger {
+		t.Fatal("making a repo public must be marked dangerous")
+	}
+}
+
+func TestSettingsToggleAndSave(t *testing.T) {
+	e, _, _ := setup(t)
+	saved := 0
+	e.Save = func() error { saved++; return nil }
+	m := start(t, e)
+	m = press(t, m, "S")
+	if m.modal != settingsModal || !strings.Contains(screen(m), "Show archived repos and forks") {
+		t.Fatalf("settings:\n%s", screen(m))
+	}
+	m = press(t, m, "enter") // first item: show hidden
+	if !e.Cfg.ShowHidden || !m.showHidden || saved != 1 {
+		t.Fatalf("toggle not applied/saved: cfg=%v model=%v saved=%d", e.Cfg.ShowHidden, m.showHidden, saved)
+	}
+	// clone dir prompt
+	for i := 0; i < 4; i++ {
+		m = press(t, m, "down")
+	}
+	m = press(t, m, "enter")
+	if m.modal != inputModal {
+		t.Fatal("clone dir should open a prompt")
+	}
+	m.input.SetValue("~/code")
+	m = press(t, m, "enter")
+	if e.Cfg.CloneDir != "~/code" || m.modal != settingsModal || saved != 2 {
+		t.Fatalf("clone dir=%q modal=%v saved=%d", e.Cfg.CloneDir, m.modal, saved)
+	}
+	m = press(t, m, "esc")
+	if m.modal != noModal {
+		t.Fatal("esc should close settings")
+	}
 }

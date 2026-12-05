@@ -24,7 +24,7 @@ import (
 	"gam/internal/tui"
 )
 
-var version = "0.2.0-dev"
+var version = "0.3.0"
 
 const usage = `gam — git account manager
 
@@ -51,6 +51,7 @@ Scripting (REPO is host:owner/name, owner/name or a unique name; @BRANCH default
   gam branch REPO@FROM NEW-NAME         create a branch on the remote
   gam delete-branch REPO@BRANCH         delete a remote branch (never the default one)
   gam open   REPO[@BRANCH]              open in the browser
+  gam visibility REPO private|public    change who can see a repo
       -y, --yes             don't ask for confirmation
 
 Git integration:
@@ -99,6 +100,8 @@ func main() {
 		err = cmdDeleteBranch(args)
 	case "open":
 		err = cmdOpen(args)
+	case "visibility":
+		err = cmdVisibility(args)
 	case "credential":
 		err = credential(args)
 	case "setup-git":

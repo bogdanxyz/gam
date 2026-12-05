@@ -23,7 +23,9 @@ import (
 
 // newEngine builds the production engine.
 func newEngine(cfg *config.Config, path string) *core.Engine {
-	return core.New(cfg, config.DefaultCacheDir(), &auth.Source{Store: auth.Keyring{}, Cfg: cfg})
+	e := core.New(cfg, config.DefaultCacheDir(), &auth.Source{Store: auth.Keyring{}, Cfg: cfg})
+	e.Save = func() error { return cfg.Save(path) }
+	return e
 }
 
 // session is an engine ready for one CLI command.
@@ -605,4 +607,37 @@ func tilde(p string) string {
 		return "~" + strings.TrimPrefix(p, h)
 	}
 	return p
+}
+
+func cmdVisibility(args []string) error {
+	pos, flags := splitArgs(args)
+	if len(pos) != 2 || (pos[1] != "private" && pos[1] != "public") {
+		return errors.New("usage: gam visibility REPO private|public [-y]")
+	}
+	s, stop, err := open(flags, false)
+	if err != nil {
+		return err
+	}
+	defer stop()
+	r, err := s.e.FindRepo(pos[0])
+	if err != nil {
+		return err
+	}
+	private := pos[1] == "private"
+	if r.Private == private {
+		fmt.Println(r.Key, "is already", pos[1])
+		return nil
+	}
+	lines := []string{"Make " + r.Key + " " + pos[1]}
+	if !private {
+		lines = append(lines, "  Anyone on the internet will be able to see the code and its history.")
+	}
+	if !s.confirm(lines...) {
+		return nil
+	}
+	if err := s.e.SetPrivate(s.ctx, r, private); err != nil {
+		return err
+	}
+	fmt.Println("✓", r.Key, "is now", pos[1])
+	return nil
 }

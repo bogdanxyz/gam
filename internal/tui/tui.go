@@ -63,6 +63,7 @@ const (
 	errorModal
 	detailsModal
 	inputModal
+	settingsModal
 )
 
 // op is anything the user confirms and gam then runs: a push, a sync batch,
@@ -105,8 +106,10 @@ type Model struct {
 	details   []string // lines of the details modal
 	detailTop int
 	input     textinput.Model
-	inputFor  *mark // branch the new-branch prompt starts from
-	onlyDirty bool  // "!" — show only repos that need attention
+	inputFor  *mark  // branch the new-branch prompt starts from
+	inputKind string // what the text prompt edits: branch | clonedir | scanroots
+	setCur    int    // selected line in the settings screen
+	onlyDirty bool   // "!" — show only repos that need attention
 
 	status    string
 	statusBad bool
@@ -130,6 +133,7 @@ func New(e *core.Engine) Model {
 	for _, a := range e.Accounts() {
 		m.accts[a.ID] = &acctState{loading: true}
 	}
+	m.showHidden = e.Cfg.ShowHidden
 	m.rebuild()
 	return m
 }
@@ -231,8 +235,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		st.loading, st.err = false, msg.err
 		var cmds []tea.Cmd
 		// Load cached branches for every repo: cheap, and gives repo summaries.
+		// With fetch_on_start, fetch each repo for live status instead.
 		for _, r := range m.e.Repos(msg.acctID) {
-			if rs := m.repos[r.Key]; rs == nil || !rs.loaded {
+			rs := m.repo(r.Key)
+			switch {
+			case m.e.Cfg.FetchOnStart && !m.e.Fresh(r) && !rs.loading && m.visible(r):
+				rs.loading = true
+				cmds = append(cmds, m.fetch(r))
+			case !rs.loaded:
 				cmds = append(cmds, m.cachedBranches(r))
 			}
 		}
@@ -318,6 +328,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.KeyMsg:
 		return m.key(msg)
+
 	}
 	return m, nil
 }
@@ -373,6 +384,9 @@ func (m Model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		case "enter":
 			m.modal = noModal
+			if m.inputKind != "branch" {
+				return m.saveSettingInput()
+			}
 			name := strings.TrimSpace(m.input.Value())
 			from := *m.inputFor
 			m.busy++
@@ -386,6 +400,8 @@ func (m Model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		var cmd tea.Cmd
 		m.input, cmd = m.input.Update(k)
 		return m, cmd
+	case settingsModal:
+		return m.settingsKey(k)
 	case confirmModal:
 		m.modal = noModal
 		if k.String() == "y" || k.String() == "Y" {
@@ -506,6 +522,11 @@ func (m Model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.newBranch()
 	case "F":
 		return m.fetchAll()
+	case "v":
+		return m.toggleVisibility()
+	case "S":
+		m.modal, m.setCur = settingsModal, 0
+		return m, nil
 	case "!":
 		m.onlyDirty = !m.onlyDirty
 		m.rebuild()
@@ -537,7 +558,7 @@ func (m *Model) move(d int) {
 }
 
 func (m *Model) viewHeight() int {
-	h := m.height - 3 // header, blank status line, footer
+	h := m.height - 2 - len(m.hintLines()) // header, status line, hotkey legend
 	if h < 1 {
 		h = 1
 	}
@@ -834,7 +855,9 @@ var (
 // View renders the screen.
 func (m Model) View() string {
 	if m.modal != noModal {
-		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, m.modalView())
+		leg := m.legend()
+		h := m.height - strings.Count(leg, "\n") - 1
+		return lipgloss.Place(m.width, h, lipgloss.Center, lipgloss.Center, m.modalView()) + "\n" + leg
 	}
 	var b strings.Builder
 	head := stTitle.Render("gam") + stDim.Render(fmt.Sprintf("  %d account(s)", len(m.e.Accounts())))
@@ -862,7 +885,8 @@ func (m Model) View() string {
 	for i := len(m.rows) - m.offset; i < vh; i++ {
 		b.WriteString("\n")
 	}
-	b.WriteString(ansi.Truncate(m.footer(), m.width, "…"))
+	b.WriteString(ansi.Truncate(m.footer(), m.width, "…") + "\n")
+	b.WriteString(m.legend())
 	return b.String()
 }
 
@@ -911,7 +935,7 @@ func (m Model) footer() string {
 	case m.filter.Value() != "":
 		return stDim.Render("filter: " + m.filter.Value() + "  (esc clears)")
 	}
-	return stDim.Render("enter open · p push · u pull · m merge · s sync · d details · F fetch all · ! attention · ? help")
+	return stDim.Render("↑↓ move · keys for the selected row are listed below")
 }
 
 func (m Model) renderRow(r row) string {
@@ -956,6 +980,11 @@ func (m Model) renderRepo(r row) string {
 		arrow = "▾"
 	}
 	s := "  " + arrow + " " + stRepo.Render(rp.Path)
+	if rp.Private {
+		s += stDim.Render(" private")
+	} else {
+		s += stWarn.Render(" public")
+	}
 	if rp.Archived {
 		s += stDim.Render(" [archived]")
 	}
@@ -1124,7 +1153,13 @@ func (m Model) modalView() string {
 			end = len(m.details)
 		}
 		return box.Render(strings.Join(m.details[m.detailTop:end], "\n"))
+	case settingsModal:
+		return box.Render(m.settingsView())
 	case inputModal:
+		if m.inputKind != "branch" {
+			return box.Render(stTitle.Render("Settings") + "\n\n" + m.input.View() + "\n\n" +
+				stDim.Render("enter saves · esc cancels"))
+		}
 		return box.Render(stTitle.Render("New branch") + "\n\n" +
 			"from " + stRepo.Render(m.inputFor.repo.Key+"@"+m.inputFor.branch) + "\n\n" +
 			m.input.View() + "\n\n" + stDim.Render("enter creates it on the remote · esc cancels"))
@@ -1145,13 +1180,14 @@ Move     ↑/↓ k/j  pgup/pgdn  g/G      enter/→ open   ←/h close / parent
 View     /  filter    .  show archived & forks    !  only repos needing attention
          r  refresh row   R  refresh everything   F  fetch every repo
          d  branch details (commits that differ)  e  show error on row
-         o  open in browser   y  copy clone URL   ?  help   q  quit
+         o  open in browser   y  copy clone URL   S  settings   ?  help   q  quit
 
 Branch   p  push: update whichever copy is behind (mirror, or remote from your clone)
          u  pull: fast-forward your local clone from the remote
          m  mark source; m on another branch fast-forwards it (any repo, any host)
          b  new branch from this one    D  delete this remote branch
-Repo     s  sync: bring every branch of repo and mirror level
+Repo     v  make private / public
+         s  sync: bring every branch of repo and mirror level
          M  create a mirror on another account and push everything
          c  clone (HTTPS through gam — no SSH key needed)
 

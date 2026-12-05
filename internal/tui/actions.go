@@ -199,6 +199,8 @@ func (m Model) newBranch() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	m.inputFor = &mark{repo: r, branch: b}
+	m.inputKind = "branch"
+	m.input.Prompt = "new branch: "
 	m.input.SetValue("")
 	m.input.Placeholder = "name (from " + b + ")"
 	m.input.Focus()
