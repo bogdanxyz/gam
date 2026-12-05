@@ -258,7 +258,7 @@ func cmdPush(args []string) error {
 		return err
 	}
 	defer stop()
-	r, b, err := s.e.FindBranch(pos[0])
+	r, b, err := s.findBranch(pos[0])
 	if err != nil {
 		return err
 	}
@@ -288,7 +288,7 @@ func cmdPull(args []string) error {
 		return err
 	}
 	defer stop()
-	r, b, err := s.e.FindBranch(pos[0])
+	r, b, err := s.findBranch(pos[0])
 	if err != nil {
 		return err
 	}
@@ -316,11 +316,11 @@ func cmdMerge(args []string) error {
 		return err
 	}
 	defer stop()
-	src, sb, err := s.e.FindBranch(pos[0])
+	src, sb, err := s.findBranch(pos[0])
 	if err != nil {
 		return err
 	}
-	dst, db, err := s.e.FindBranch(pos[1])
+	dst, db, err := s.findBranch(pos[1])
 	if err != nil {
 		return err
 	}
@@ -362,7 +362,7 @@ func cmdSync(args []string) error {
 			repos = append(repos, r)
 		}
 	} else {
-		r, err := s.e.FindRepo(pos[0])
+		r, err := s.findRepo(pos[0])
 		if err != nil {
 			return err
 		}
@@ -415,7 +415,7 @@ func cmdMirror(args []string) error {
 		return err
 	}
 	defer stop()
-	r, err := s.e.FindRepo(pos[0])
+	r, err := s.findRepo(pos[0])
 	if err != nil {
 		return err
 	}
@@ -447,7 +447,7 @@ func cmdClone(args []string) error {
 		return err
 	}
 	defer stop()
-	r, err := s.e.FindRepo(pos[0])
+	r, err := s.findRepo(pos[0])
 	if err != nil {
 		return err
 	}
@@ -470,7 +470,7 @@ func cmdBranch(args []string) error {
 		return err
 	}
 	defer stop()
-	r, from, err := s.e.FindBranch(pos[0])
+	r, from, err := s.findBranch(pos[0])
 	if err != nil {
 		return err
 	}
@@ -491,7 +491,7 @@ func cmdDeleteBranch(args []string) error {
 		return err
 	}
 	defer stop()
-	r, b, err := s.e.FindBranch(pos[0])
+	r, b, err := s.findBranch(pos[0])
 	if err != nil {
 		return err
 	}
@@ -522,7 +522,7 @@ func cmdOpen(args []string) error {
 		return err
 	}
 	defer stop()
-	r, b, err := s.e.FindBranch(pos[0])
+	r, b, err := s.findBranch(pos[0])
 	if err != nil {
 		return err
 	}
@@ -619,7 +619,7 @@ func cmdVisibility(args []string) error {
 		return err
 	}
 	defer stop()
-	r, err := s.e.FindRepo(pos[0])
+	r, err := s.findRepo(pos[0])
 	if err != nil {
 		return err
 	}
@@ -640,4 +640,32 @@ func cmdVisibility(args []string) error {
 	}
 	fmt.Println("✓", r.Key, "is now", pos[1])
 	return nil
+}
+
+// findRepo resolves a repo, re-listing every account once if the cached list
+// doesn't know it (e.g. right after a repo was created or renamed).
+func (s *session) findRepo(spec string) (hosts.Repo, error) {
+	r, err := s.e.FindRepo(spec)
+	if err != nil && strings.Contains(err.Error(), "no repo matches") {
+		s.refreshAll()
+		return s.e.FindRepo(spec)
+	}
+	return r, err
+}
+
+func (s *session) findBranch(spec string) (hosts.Repo, string, error) {
+	r, b, err := s.e.FindBranch(spec)
+	if err != nil && strings.Contains(err.Error(), "no repo matches") {
+		s.refreshAll()
+		return s.e.FindBranch(spec)
+	}
+	return r, b, err
+}
+
+func (s *session) refreshAll() {
+	for _, a := range s.e.Accounts() {
+		if err := s.e.RefreshRepos(s.ctx, a.ID); err != nil {
+			fmt.Fprintln(os.Stderr, "warning:", a.ID+":", err)
+		}
+	}
 }
