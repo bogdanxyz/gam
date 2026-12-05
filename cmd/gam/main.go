@@ -20,23 +20,42 @@ import (
 
 	"gam/internal/auth"
 	"gam/internal/config"
-	"gam/internal/core"
 	"gam/internal/hosts"
 	"gam/internal/tui"
 )
 
-var version = "0.1.0-dev"
+var version = "0.2.0-dev"
 
 const usage = `gam — git account manager
 
 Usage:
   gam                                   open the tree (TUI)
-  gam login github|gitlab [flags]       sign in an account (repeat for more accounts)
+
+Accounts:
+  gam login github|gitlab|gitea [flags] sign in an account (repeat for more accounts)
       --token               use a personal access token instead of the browser
-      --base-url URL        self-hosted GitLab, e.g. https://gitlab.example.com
+      --base-url URL        self-hosted GitLab / Gitea / Forgejo (gitea defaults to codeberg.org)
       --client-id ID        OAuth client ID to use (saved to config)
   gam logout <account-id>               forget an account and its token
   gam accounts                          list accounts and token status
+  gam doctor                            check git, keyring, tokens and SSH keys
+
+Scripting (REPO is host:owner/name, owner/name or a unique name; @BRANCH defaults to the default branch):
+  gam status [filter] [--fetch] [--dirty] [--json]
+  gam push   REPO@BRANCH                fast-forward the stale copy (mirror or remote)
+  gam pull   REPO@BRANCH                fast-forward your local clone
+  gam merge  SRC@BRANCH DST@BRANCH      fast-forward DST to SRC (any repos, any hosts)
+  gam sync   REPO | --all               bring every branch of REPO and its mirror level
+  gam mirror REPO ACCOUNT-ID            create REPO on another account and push all branches
+  gam clone  REPO                       clone into clone_dir (default: first scan root)
+  gam branch REPO@FROM NEW-NAME         create a branch on the remote
+  gam delete-branch REPO@BRANCH         delete a remote branch (never the default one)
+  gam open   REPO[@BRANCH]              open in the browser
+      -y, --yes             don't ask for confirmation
+
+Git integration:
+  gam credential get                    git credential helper (uses gam's tokens over HTTPS)
+  gam setup-git [--apply]               show (or apply) the git config to use that helper
   gam version
 
 Config: %s
@@ -58,6 +77,32 @@ func main() {
 		err = logout(args)
 	case "accounts":
 		err = accounts()
+	case "doctor":
+		err = doctor()
+	case "status", "st":
+		err = cmdStatus(args)
+	case "push":
+		err = cmdPush(args)
+	case "pull":
+		err = cmdPull(args)
+	case "merge":
+		err = cmdMerge(args)
+	case "sync":
+		err = cmdSync(args)
+	case "mirror":
+		err = cmdMirror(args)
+	case "clone":
+		err = cmdClone(args)
+	case "branch":
+		err = cmdBranch(args)
+	case "delete-branch":
+		err = cmdDeleteBranch(args)
+	case "open":
+		err = cmdOpen(args)
+	case "credential":
+		err = credential(args)
+	case "setup-git":
+		err = setupGit(args)
 	case "version", "--version":
 		fmt.Println("gam", version)
 	case "help", "-h", "--help":
@@ -87,7 +132,7 @@ func runTUI() error {
 		fmt.Printf("No accounts yet. Sign one in first:\n\n  gam login github\n  gam login gitlab\n\n(config: %s)\n", path)
 		return nil
 	}
-	e := core.New(cfg, config.DefaultCacheDir(), &auth.Source{Store: auth.Keyring{}, Cfg: cfg})
+	e := newEngine(cfg, path)
 	e.LoadCache()
 	_, err = tea.NewProgram(tui.New(e), tea.WithAltScreen()).Run()
 	return err
@@ -108,8 +153,12 @@ func login(args []string) error {
 	if kind == "" && fs.NArg() > 0 {
 		kind = fs.Arg(0)
 	}
-	if kind != config.KindGitHub && kind != config.KindGitLab {
-		return errors.New("usage: gam login github|gitlab [--token] [--base-url URL] [--client-id ID]")
+	if kind != config.KindGitHub && kind != config.KindGitLab && kind != config.KindGitea {
+		return errors.New("usage: gam login github|gitlab|gitea [--token] [--base-url URL] [--client-id ID]")
+	}
+	if kind == config.KindGitea && !*useToken {
+		fmt.Println("Gitea/Forgejo/Codeberg sign in with a token (no browser flow).")
+		*useToken = true
 	}
 	cfg, path, err := loadConfig()
 	if err != nil {
@@ -190,8 +239,11 @@ func deviceLogin(ctx context.Context, kind, base, clientID string) (*auth.Token,
 
 func promptToken(kind, host string) (*auth.Token, error) {
 	scopes := "repo, workflow (classic) — or fine-grained: Contents read/write, Metadata read"
-	if kind == config.KindGitLab {
-		scopes = "read_api, read_user, write_repository"
+	switch kind {
+	case config.KindGitLab:
+		scopes = "read_api, read_user, write_repository  (add `api` to let gam create mirror projects)"
+	case config.KindGitea:
+		scopes = "repository: Read and Write, user: Read"
 	}
 	fmt.Printf("Personal access token for %s\n  needs scopes: %s\nToken (input hidden): ", host, scopes)
 	var raw string

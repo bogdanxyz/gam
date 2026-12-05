@@ -95,8 +95,30 @@ load your key into `ssh-agent` first.
 **Safety.** Every push is a plain (non-force) push of an explicit SHA, after gam
 has checked `merge-base --is-ancestor`; the server rejects anything that raced.
 
-## Out of scope for v1 (v2 candidates)
+## v0.2 additions (2026-12-05)
 
-Real merges with conflict resolution · PR/MR creation · force push · cloning ·
-pulling into local clones · organisations/groups and collaborator repos ·
-comparison with the default branch · mouse support · GitHub Enterprise.
+Built on the same rules: everything is a fast-forward, nothing is ever force-pushed,
+and every change goes through a confirm dialog (or `-y` on the CLI).
+
+| Feature | TUI | CLI |
+|---|---|---|
+| Sync a whole repo with its mirror (diverged branches skipped) | `s` | `gam sync REPO` / `--all` |
+| Create a mirror repo on another account and push every branch | `M` | `gam mirror REPO ACCOUNT` |
+| Clone over HTTPS, authenticated through gam | `c` | `gam clone REPO` |
+| Fast-forward the local clone from the remote | `u` | `gam pull REPO@BRANCH` |
+| Create a remote branch from another | `b` | `gam branch REPO@FROM NEW` |
+| Delete a remote branch (never the default; warns about unmerged commits) | `D` | `gam delete-branch REPO@BRANCH` |
+| Branch details: commits that differ from mirror and clone | `d` | `gam status --json` |
+| Fetch everything, "needs attention" filter and counts | `F`, `!` | `gam status --fetch --dirty` |
+| Open in browser / copy clone URL | `o`, `y` | `gam open REPO[@BRANCH]` |
+| Scriptable status | — | `gam status [--json]` |
+| Gitea / Forgejo / Codeberg accounts (token login) | — | `gam login gitea` |
+| Collaborator, organisation and group repos | — | `include = "all"` per account |
+| Hide repos by pattern; choose where clones go | — | `ignore = [...]`, `clone_dir` |
+| git credential helper using gam's tokens (ADR 0004) | — | `gam credential`, `gam setup-git` |
+| Health check: tools, tokens, SSH keys per host | — | `gam doctor` |
+
+## Still out of scope (candidates)
+
+Real merges with conflict resolution · PR/MR creation · force push ·
+comparison with the default branch · mouse support · GitHub Enterprise device login.

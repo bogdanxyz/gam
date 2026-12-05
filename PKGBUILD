@@ -1,8 +1,8 @@
 # Build and install from this checkout:  makepkg -si
 pkgname=gam
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
-pkgdesc="TUI tree of your GitHub and GitLab accounts with branch sync status and cross-host fast-forwards"
+pkgdesc="TUI and CLI for all your GitHub, GitLab and Gitea/Codeberg accounts: branch sync status, cross-host fast-forwards, mirrors"
 arch=('x86_64' 'aarch64')
 license=('unknown')
 depends=('git')

@@ -44,3 +44,17 @@ func TestHostOf(t *testing.T) {
 		t.Fatal(h)
 	}
 }
+
+func TestIgnoreAndCloneRoot(t *testing.T) {
+	c := &Config{Ignore: []string{"github:alice/old-*", "codeberg:*/scratch"}, ScanRoots: []string{"~/src"}}
+	if !c.Ignored("github.com:alice/old-blog") || !c.Ignored("codeberg.org:bob/scratch") || c.Ignored("github.com:alice/new") {
+		t.Fatal("ignore patterns wrong")
+	}
+	if c.CloneRoot() != "~/src" {
+		t.Fatal(c.CloneRoot())
+	}
+	c.CloneDir = "~/clones"
+	if c.CloneRoot() != "~/clones" {
+		t.Fatal(c.CloneRoot())
+	}
+}

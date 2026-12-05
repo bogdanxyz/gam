@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -16,15 +17,26 @@ import (
 const (
 	KindGitHub = "github"
 	KindGitLab = "gitlab"
+	KindGitea  = "gitea" // Gitea, Forgejo, Codeberg
+)
+
+// Kinds lists every supported host kind.
+var Kinds = []string{KindGitHub, KindGitLab, KindGitea}
+
+// Repo scopes for Account.Include.
+const (
+	IncludeOwned = "owned" // repos the account owns (default)
+	IncludeAll   = "all"   // plus collaborator, organisation and group repos
 )
 
 // Account is one signed-in identity on a host.
 type Account struct {
 	ID      string `toml:"id"`       // "<host>/<user>"
-	Kind    string `toml:"kind"`     // github | gitlab
+	Kind    string `toml:"kind"`     // github | gitlab | gitea
 	BaseURL string `toml:"base_url"` // https://github.com, https://gitlab.example.com
 	User    string `toml:"user"`
-	Auth    string `toml:"auth"` // oauth | token
+	Auth    string `toml:"auth"`              // oauth | token
+	Include string `toml:"include,omitempty"` // owned (default) | all
 }
 
 // Host is the account's host name, e.g. "github.com".
@@ -50,7 +62,30 @@ type Config struct {
 	OAuth     map[string]string `toml:"oauth"` // host → OAuth client ID
 	Accounts  []Account         `toml:"account"`
 	Mirrors   []Mirror          `toml:"mirror"`
-	Local     map[string]string `toml:"local"` // repo key → clone path
+	Local     map[string]string `toml:"local"`               // repo key → clone path
+	Ignore    []string          `toml:"ignore,omitempty"`    // glob patterns on repo keys to hide
+	CloneDir  string            `toml:"clone_dir,omitempty"` // where `c` clones to (default: first scan root)
+}
+
+// Ignored reports whether a repo key matches one of the ignore patterns.
+func (c *Config) Ignored(key string) bool {
+	for _, pat := range c.Ignore {
+		if ok, _ := path.Match(NormalizeRepoKey(pat), key); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// CloneRoot is the directory new clones go into.
+func (c *Config) CloneRoot() string {
+	if c.CloneDir != "" {
+		return c.CloneDir
+	}
+	if len(c.ScanRoots) > 0 {
+		return c.ScanRoots[0]
+	}
+	return "~/Projects"
 }
 
 // DefaultPath is $XDG_CONFIG_HOME/gam/config.toml.
@@ -146,14 +181,19 @@ func NormalizeRepoKey(k string) string {
 		k = "github.com:" + strings.TrimPrefix(k, "github:")
 	case strings.HasPrefix(k, "gitlab:"):
 		k = "gitlab.com:" + strings.TrimPrefix(k, "gitlab:")
+	case strings.HasPrefix(k, "codeberg:"):
+		k = "codeberg.org:" + strings.TrimPrefix(k, "codeberg:")
 	}
 	return k
 }
 
 // DefaultBaseURL returns the public instance for a kind.
 func DefaultBaseURL(kind string) string {
-	if kind == KindGitLab {
+	switch kind {
+	case KindGitLab:
 		return "https://gitlab.com"
+	case KindGitea:
+		return "https://codeberg.org"
 	}
 	return "https://github.com"
 }

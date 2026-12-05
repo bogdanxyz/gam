@@ -109,6 +109,13 @@ func (e *Engine) setReposLocked(acctID string, rs []hosts.Repo) {
 	for _, old := range e.repos[acctID] {
 		delete(e.byKey, old.Key)
 	}
+	kept := rs[:0:0]
+	for _, r := range rs {
+		if !e.Cfg.Ignored(r.Key) {
+			kept = append(kept, r)
+		}
+	}
+	rs = kept
 	sort.SliceStable(rs, func(i, j int) bool { return rs[i].PushedAt.After(rs[j].PushedAt) })
 	e.repos[acctID] = rs
 	for _, r := range rs {
@@ -141,7 +148,7 @@ func (e *Engine) RefreshRepos(ctx context.Context, acctID string) error {
 	if !ok {
 		return fmt.Errorf("unknown account %s", acctID)
 	}
-	rs, err := e.NewClient(a, e.tokenFunc(a)).OwnedRepos(ctx)
+	rs, err := e.NewClient(a, e.tokenFunc(a)).ListRepos(ctx)
 	if err != nil {
 		return err
 	}
@@ -276,7 +283,7 @@ func (e *Engine) cred(ctx context.Context, r hosts.Repo) (*gitstore.Cred, error)
 	if err != nil {
 		return nil, err
 	}
-	return &gitstore.Cred{User: hosts.GitUser(a.Kind), Token: tok}, nil
+	return &gitstore.Cred{User: hosts.GitUser(a), Token: tok}, nil
 }
 
 func (e *Engine) acquire(ctx context.Context) (func(), error) {
@@ -421,11 +428,13 @@ func (e *Engine) Branches(ctx context.Context, r hosts.Repo) ([]BranchStatus, er
 type ActionKind int
 
 const (
-	RemoteFF  ActionKind = iota // fast-forward a remote branch via the cache store
-	LocalPush                   // git push from the local clone with the user's own setup
+	RemoteFF     ActionKind = iota // fast-forward (or create) a remote branch via the cache store
+	LocalPush                      // git push from the local clone with the user's own setup
+	LocalPull                      // fast-forward the local clone's branch from the remote
+	DeleteRemote                   // delete a remote branch
 )
 
-// Action is a planned, confirmable fast-forward.
+// Action is a planned, confirmable change to one branch.
 type Action struct {
 	Kind   ActionKind
 	From   string // "<repo key>@<branch>" or "local <path>@<branch>"
@@ -433,6 +442,7 @@ type Action struct {
 	SrcSHA string
 	DstSHA string // "" = branch will be created
 	Count  int    // commits the target gains (0 when creating)
+	Note   string // extra warning shown in the confirm dialog
 
 	store     *gitstore.Store
 	dst       hosts.Repo
@@ -443,7 +453,14 @@ type Action struct {
 
 // Summary is the one-line confirm text.
 func (a *Action) Summary() string {
-	if a.DstSHA == "" {
+	switch {
+	case a.Kind == DeleteRemote:
+		return fmt.Sprintf("Delete %s (was %s)", a.To, short(a.DstSHA))
+	case a.Kind == LocalPull && a.DstSHA == "":
+		return fmt.Sprintf("Create local branch %s at %s", a.To, short(a.SrcSHA))
+	case a.Kind == LocalPull:
+		return fmt.Sprintf("Update %s %s → %s by %d commit(s) from %s", a.To, short(a.DstSHA), short(a.SrcSHA), a.Count, a.From)
+	case a.DstSHA == "":
 		return fmt.Sprintf("Create %s at %s (from %s)", a.To, short(a.SrcSHA), a.From)
 	}
 	return fmt.Sprintf("Fast-forward %s %s → %s by %d commit(s) from %s",
@@ -582,28 +599,48 @@ func (e *Engine) PlanMerge(ctx context.Context, src hosts.Repo, srcBranch string
 
 // Execute performs a planned action and re-fetches what it touched.
 func (e *Engine) Execute(ctx context.Context, a *Action) error {
+	if err := e.run(ctx, a); err != nil {
+		return err
+	}
+	return e.refetch(ctx, a.touch)
+}
+
+func (e *Engine) run(ctx context.Context, a *Action) error {
 	switch a.Kind {
 	case RemoteFF:
 		c, err := e.cred(ctx, a.dst)
 		if err != nil {
 			return err
 		}
-		if err := a.store.FastForward(ctx, a.SrcSHA, repoNS(a.dst), a.dst.CloneURL, a.dstBranch, c); err != nil {
-			return err
-		}
+		return a.store.FastForward(ctx, a.SrcSHA, repoNS(a.dst), a.dst.CloneURL, a.dstBranch, c)
 	case LocalPush:
-		if err := gitstore.PushLocal(ctx, a.clone.Path, a.clone.Remote, a.dstBranch); err != nil {
+		return gitstore.PushLocal(ctx, a.clone.Path, a.clone.Remote, a.dstBranch)
+	case LocalPull:
+		return gitstore.PullFF(ctx, a.clone.Path, a.clone.Remote, a.dstBranch)
+	case DeleteRemote:
+		c, err := e.cred(ctx, a.dst)
+		if err != nil {
 			return err
 		}
+		return a.store.DeleteRemoteBranch(ctx, repoNS(a.dst), a.dst.CloneURL, a.dstBranch, c)
 	}
+	return fmt.Errorf("unknown action kind %d", a.Kind)
+}
+
+func (e *Engine) refetch(ctx context.Context, repos []hosts.Repo) error {
+	seen := map[string]bool{}
 	var errs []error
-	for _, r := range a.touch {
+	for _, r := range repos {
+		if seen[r.Key] {
+			continue
+		}
+		seen[r.Key] = true
 		if err := e.Fetch(ctx, r); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	if len(errs) > 0 {
-		return fmt.Errorf("pushed, but refreshing failed: %w", errors.Join(errs...))
+		return fmt.Errorf("done, but refreshing failed: %w", errors.Join(errs...))
 	}
 	return nil
 }

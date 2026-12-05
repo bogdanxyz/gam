@@ -1,6 +1,6 @@
 # gam — git account manager
 
-A terminal UI that shows all your GitHub and GitLab accounts as one tree
+A terminal UI (and CLI) that shows all your GitHub, GitLab and Gitea/Codeberg accounts as one tree
 (**account → repo → branch**), shows whether each branch matches its **mirror**
 on the other host and your **local clone**, and fast-forwards branches with one
 key, including from GitHub to GitLab and back. It never force-pushes.
@@ -100,20 +100,35 @@ file `~/.config/gam/config.toml` never contains them.
 gam
 ```
 
+**Moving around**
+
 | Key | Action |
 |-----|--------|
-| `↑↓` / `jk` | move |
+| `↑↓` / `jk`, `pgup/pgdn`, `g/G` | move |
 | `enter` / `→` | open or close an account or repo (opening fetches it in the background) |
 | `←` | close / jump to parent |
-| `p` | **push**: bring the same-named branch up to date on whichever side is behind (the mirror, or the remote from your local clone) |
-| `m` | **merge**: mark a source branch, move to any target branch (any repo, any host), press `m` again → fast-forward |
-| `r` / `R` | refresh this row / everything |
-| `/` | filter repos and branches · `.` show archived repos and forks |
+| `/` | filter repos and branches |
+| `.` | show archived repos and forks |
+| `!` | show only repos that **need attention** (press `F` first to fetch everything) |
+| `r` / `R` / `F` | refresh this row / refresh everything / fetch every repo |
+| `d` | **details**: the commits that differ from the mirror and your clone, plus recent history |
+| `o` / `y` | open in the browser / copy the clone URL |
 | `e` | show the error on a row marked `✗` or `!` |
-| `?` | help · `q` quit |
+| `?` / `q` | help / quit |
 
-Every push and merge shows a confirm dialog with the commits and SHAs before
-anything happens.
+**Changing things.** Every action shows a confirm dialog first, and gam only
+ever fast-forwards.
+
+| Key | Action |
+|-----|--------|
+| `p` | **push**: bring the same-named branch up to date on whichever copy is behind (the mirror, or the remote from your local clone) |
+| `u` | **pull**: fast-forward the branch in your local clone (uncommitted work is kept) |
+| `m` | **merge**: mark a source branch, move to any target branch (any repo, any host), press `m` again |
+| `s` | **sync**: push every branch of the repo and its mirror in one go; diverged branches are skipped and listed |
+| `M` | **mirror**: create the repo on another account (private if the original is) and push every branch |
+| `c` | **clone** into `clone_dir` over HTTPS, authenticated through gam (no SSH key needed) |
+| `b` | create a **new branch** on the remote from the selected one |
+| `D` | **delete** the remote branch. Never the default branch; warns about commits not on it |
 
 ### Badges
 
@@ -124,12 +139,48 @@ or host. `L` is your local clone.
 |---|---|
 | `✓` | identical |
 | `↑n` | this side is *n* commits ahead (`p` pushes it over) |
-| `↓n` | the other side is *n* ahead (for `⇄`, `p` brings it here; for `L` you need to `git pull` yourself) |
+| `↓n` | the other side is *n* ahead (for `⇄`, `p` brings it here; for `L`, press `u`) |
 | `⚠a/b` | diverged. gam refuses; resolve it in a terminal |
 | `+` | the branch doesn't exist on the other side (`p` creates it on the mirror) |
 | `—` | no mirror / no local clone |
+| `≠n` (on a repo) | *n* branches need attention |
 
 Dimmed badges are from the cache and haven't been refreshed in this session yet.
+
+## Command line and scripts
+
+Everything in the TUI also works as a command. A repo can be named as
+`github:owner/name`, `owner/name` or a unique name, and `@branch` defaults to
+the default branch. Add `-y` to skip the confirmation (for scripts).
+
+```bash
+gam status --fetch --dirty            # what needs attention, live
+gam status --json                     # machine-readable
+gam push gma@main                     # update whichever copy is behind
+gam pull gma@main                     # fast-forward ~/Projects/gma
+gam merge github:me/app@feat gitlab:me/app@main
+gam sync --all -y                     # level every mirrored repo
+gam mirror gma codeberg.org/me        # create + push a third copy
+gam clone dotfiles
+gam branch gma@main release/1.0
+gam delete-branch gma@old-experiment
+gam open gma@main
+gam doctor                            # check tools, tokens and SSH keys
+```
+
+### Plain git over HTTPS with gam's tokens
+
+gam is also a git credential helper. Clones made with `c` / `gam clone`
+already use it. To make every HTTPS `git push` and `git pull` for your
+accounts' hosts use gam's tokens, without SSH keys, run:
+
+```bash
+gam setup-git --apply
+```
+
+With several accounts on one host, gam picks the account whose username
+matches the repo's owner in the URL. Run `gam setup-git` without `--apply` to
+see the exact git config first.
 
 ## Configuration
 
@@ -137,25 +188,57 @@ Dimmed badges are from the cache and haven't been refreshed in this session yet.
 
 ```toml
 scan_roots = ["~/Projects", "~/work"]   # where to look for local clones (3 levels deep)
+clone_dir  = "~/Projects"               # where `c` clones to (default: first scan root)
+ignore     = ["github:me/old-*", "gitlab:me/scratch"]   # hide repos (glob patterns)
 
-[[mirror]]                              # pair repos whose names differ
-repos = ["github:alice/foo", "gitlab:alice/foo-mirror"]
+[[account]]
+id = "github.com/me"
+# ...
+include = "all"     # also list collaborator, organisation and group repos (default: "owned")
 
-[local]                                 # point a repo at a clone the scan can't find
-"github:alice/bar" = "~/code/bar"
+[[mirror]]          # pair repos whose names differ
+repos = ["github:me/foo", "gitlab:me/foo-mirror"]
+
+[local]             # point a repo at a clone the scan can't find
+"github:me/bar" = "~/code/bar"
 ```
 
 The cache lives in `~/.cache/gam/` and can be deleted at any time.
 
+### Gitea, Forgejo and Codeberg
+
+```bash
+gam login gitea --token                                   # codeberg.org
+gam login gitea --token --base-url https://git.example.com
+```
+
+Create the token under *Settings → Applications* with **repository: Read and
+Write** and **user: Read**.
+
 ## Troubleshooting
+
+Start with:
+
+```bash
+gam doctor
+```
+
+It checks git, the keyring, every token, and whether each host accepts your
+SSH key, and it says how to fix whatever it finds.
 
 - **`keyring: … secret service`**: no keyring is running. Install and start
   `gnome-keyring` (or `kwallet`), and make sure your session unlocks it at
   login. On a bare TTY or over SSH you can run
   `dbus-run-session -- sh -c 'echo -n pw | gnome-keyring-daemon --unlock; gam'`.
 - **Pushing from a local clone fails with `Permission denied (publickey)`**:
-  gam runs SSH in batch mode so it can't take over the screen with a
-  passphrase prompt. Run `ssh-add` first.
+  either the host doesn't have your SSH key (`gam doctor` links the page to
+  add it), or the key has a passphrase and isn't loaded. gam runs SSH in batch
+  mode so it can't take over the screen with a prompt, so run `ssh-add` first.
+  Alternatively, switch the clone to HTTPS and run `gam setup-git --apply`.
+- **GitLab says 403 when creating a mirror (`M`)**: the token needs the `api`
+  scope to create projects. Make a new token with `api` added and run
+  `gam login gitlab --token`, or create the project in the browser and press
+  `p`/`s`.
 - **Account shows `✗ re-login needed`**: the token was revoked or expired. Run
   `gam login github` (or `gitlab`) again.
 - **GitHub rejects a push that touches `.github/workflows`**: the token needs

@@ -103,8 +103,10 @@ func Open(path string) (*Store, error) {
 	return &Store{Path: path}, nil
 }
 
+// git runs a command against the store. --git-dir is always explicit, so
+// hardened setups (safe.bareRepository=explicit) accept the bare store.
 func (s *Store) git(ctx context.Context, cred *Cred, args ...string) (string, error) {
-	return run(ctx, s.Path, cred, nil, args...)
+	return run(ctx, s.Path, cred, nil, append([]string{"--git-dir=" + s.Path}, args...)...)
 }
 
 func nsRef(ns, branch string) string { return "refs/gam/" + ns + "/heads/" + branch }
@@ -273,18 +275,8 @@ func (s *Store) FastForward(ctx context.Context, srcSHA, dstNS, dstURL, dstBranc
 // PushLocal pushes branch from a local clone to one of its remotes using the
 // user's own git configuration. SSH runs in batch mode so it can't prompt.
 func PushLocal(ctx context.Context, clone, remote, branch string) error {
-	cmd := exec.CommandContext(ctx, "git", "push", "-q", remote, "refs/heads/"+branch+":refs/heads/"+branch)
-	cmd.Dir = clone
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
-	if os.Getenv("GIT_SSH_COMMAND") == "" {
-		cmd.Env = append(cmd.Env, "GIT_SSH_COMMAND=ssh -o BatchMode=yes")
-	}
-	var errb bytes.Buffer
-	cmd.Stderr = &errb
-	if err := cmd.Run(); err != nil {
-		return &GitError{Args: []string{"push"}, Stderr: errb.String(), Err: err}
-	}
-	return nil
+	_, err := userGit(ctx, clone, "push", "-q", remote, "refs/heads/"+branch+":refs/heads/"+branch)
+	return err
 }
 
 // Remotes returns name→URL for every remote of a local clone.

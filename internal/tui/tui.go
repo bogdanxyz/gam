@@ -61,7 +61,19 @@ const (
 	chooseModal
 	helpModal
 	errorModal
+	detailsModal
+	inputModal
 )
+
+// op is anything the user confirms and gam then runs: a push, a sync batch,
+// creating a mirror, deleting a branch...
+type op struct {
+	title  string   // headline in the confirm dialog / choice list
+	lines  []string // details
+	danger bool     // drawn in red, needs an explicit y
+	run    func(ctx context.Context) (string, error)
+	touch  []hosts.Repo
+}
 
 type mark struct {
 	repo   hosts.Repo
@@ -85,11 +97,16 @@ type Model struct {
 	filter    textinput.Model
 	filtering bool
 
-	mark    *mark
-	modal   modalKind
-	choices []*core.Action
-	confirm *core.Action
-	errText string
+	mark      *mark
+	modal     modalKind
+	choices   []*op
+	confirm   *op
+	errText   string
+	details   []string // lines of the details modal
+	detailTop int
+	input     textinput.Model
+	inputFor  *mark // branch the new-branch prompt starts from
+	onlyDirty bool  // "!" — show only repos that need attention
 
 	status    string
 	statusBad bool
@@ -105,8 +122,11 @@ func New(e *core.Engine) Model {
 	ti.Placeholder = "filter repos and branches"
 	sp := spinner.New()
 	sp.Spinner = spinner.MiniDot
+	in := textinput.New()
+	in.Prompt = "new branch: "
+	in.CharLimit = 200
 	m := Model{e: e, ctx: ctx, cancel: cancel, accts: map[string]*acctState{}, repos: map[string]*repoState{},
-		filter: ti, spin: sp, width: 100, height: 30}
+		filter: ti, input: in, spin: sp, width: 100, height: 30}
 	for _, a := range e.Accounts() {
 		m.accts[a.ID] = &acctState{loading: true}
 	}
@@ -129,12 +149,21 @@ type branchesMsg struct {
 	fetched  bool // true when this came from a network fetch, not the cache
 }
 type planMsg struct {
-	acts []*core.Action
-	err  error
+	ops []*op
+	err error
 }
 type execMsg struct {
-	act *core.Action
+	op  *op
+	msg string
 	err error
+}
+type detailsMsg struct {
+	lines []string
+	err   error
+}
+type infoMsg struct {
+	text string
+	err  error
 }
 
 func (m Model) refreshRepos(id string) tea.Cmd {
@@ -195,12 +224,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, cmd
 
 	case reposMsg:
+		if msg.err != nil {
+			m.e.Logf("%s: listing repos: %v", msg.acctID, msg.err)
+		}
 		st := m.acct(msg.acctID)
 		st.loading, st.err = false, msg.err
 		var cmds []tea.Cmd
-		// Show cached branches for repos the user already expanded.
+		// Load cached branches for every repo: cheap, and gives repo summaries.
 		for _, r := range m.e.Repos(msg.acctID) {
-			if rs := m.repos[r.Key]; rs != nil && rs.expanded && !rs.loaded {
+			if rs := m.repos[r.Key]; rs == nil || !rs.loaded {
 				cmds = append(cmds, m.cachedBranches(r))
 			}
 		}
@@ -215,12 +247,21 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case branchesMsg:
+		if msg.err != nil {
+			m.e.Logf("%s: %v", msg.key, msg.err)
+		}
+		if msg.warn != nil {
+			m.e.Logf("%s (mirror/clone): %v", msg.key, msg.warn)
+		}
 		rs := m.repo(msg.key)
 		rs.branches, rs.loaded = msg.branches, true
 		if msg.fetched {
 			rs.err, rs.warn, rs.loading = msg.err, msg.warn, false
 		} else if msg.err != nil {
 			rs.err = msg.err
+		}
+		if !m.anyLoading() && (strings.HasPrefix(m.status, "fetching") || strings.HasPrefix(m.status, "refreshing")) {
+			m.setStatus("✓ up to date", false)
 		}
 		m.rebuild()
 		return m, nil
@@ -232,26 +273,48 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.setStatus("", false)
-		if len(msg.acts) == 1 {
-			m.confirm, m.modal = msg.acts[0], confirmModal
+		if len(msg.ops) == 1 {
+			m.confirm, m.modal = msg.ops[0], confirmModal
 		} else {
-			m.choices, m.modal = msg.acts, chooseModal
+			m.choices, m.modal = msg.ops, chooseModal
 		}
 		return m, nil
 
 	case execMsg:
 		m.busy--
 		var cmds []tea.Cmd
-		for _, r := range msg.act.Touched() {
+		for _, r := range msg.op.touch {
 			cmds = append(cmds, m.cachedBranches(r))
 		}
 		if msg.err != nil {
+			m.e.Logf("action %q failed: %v", msg.op.title, msg.err)
 			m.setStatus("✗ "+msg.err.Error(), true)
 		} else {
-			m.setStatus("✓ "+msg.act.Summary(), false)
+			m.e.Logf("done: %s", msg.msg)
+			m.setStatus("✓ "+msg.msg, false)
 			m.mark = nil
 		}
+		m.rebuild()
 		return m, tea.Batch(cmds...)
+
+	case detailsMsg:
+		m.busy--
+		if msg.err != nil {
+			m.setStatus(msg.err.Error(), true)
+			return m, nil
+		}
+		m.setStatus("", false)
+		m.details, m.detailTop, m.modal = msg.lines, 0, detailsModal
+		return m, nil
+
+	case infoMsg:
+		m.busy--
+		if msg.err != nil {
+			m.setStatus("✗ "+msg.err.Error(), true)
+		} else {
+			m.setStatus(msg.text, false)
+		}
+		return m, nil
 
 	case tea.KeyMsg:
 		return m.key(msg)
@@ -284,13 +347,55 @@ func (m Model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case helpModal, errorModal:
 		m.modal = noModal
 		return m, nil
+	case detailsModal:
+		switch k.String() {
+		case "up", "k":
+			if m.detailTop > 0 {
+				m.detailTop--
+			}
+		case "down", "j":
+			if m.detailTop < len(m.details)-1 {
+				m.detailTop++
+			}
+		case "pgdown", " ":
+			m.detailTop = min(m.detailTop+m.viewHeight()/2, max(len(m.details)-1, 0))
+		case "pgup":
+			m.detailTop = max(m.detailTop-m.viewHeight()/2, 0)
+		default:
+			m.modal = noModal
+		}
+		return m, nil
+	case inputModal:
+		switch k.String() {
+		case "esc":
+			m.modal = noModal
+			m.setStatus("cancelled", false)
+			return m, nil
+		case "enter":
+			m.modal = noModal
+			name := strings.TrimSpace(m.input.Value())
+			from := *m.inputFor
+			m.busy++
+			m.setStatus("creating "+name+"…", false)
+			o := &op{touch: []hosts.Repo{from.repo}}
+			return m, func() tea.Msg {
+				err := m.e.CreateBranch(m.ctx, from.repo, from.branch, name)
+				return execMsg{op: o, msg: "created " + from.repo.Key + "@" + name + " from " + from.branch, err: err}
+			}
+		}
+		var cmd tea.Cmd
+		m.input, cmd = m.input.Update(k)
+		return m, cmd
 	case confirmModal:
 		m.modal = noModal
 		if k.String() == "y" || k.String() == "Y" {
-			act := m.confirm
+			o := m.confirm
 			m.busy++
-			m.setStatus("pushing… "+act.Summary(), false)
-			return m, func() tea.Msg { return execMsg{act: act, err: m.e.Execute(m.ctx, act)} }
+			m.setStatus("working… "+o.title, false)
+			return m, func() tea.Msg {
+				msg, err := o.run(m.ctx)
+				return execMsg{op: o, msg: msg, err: err}
+			}
 		}
 		m.setStatus("cancelled", false)
 		return m, nil
@@ -381,6 +486,34 @@ func (m Model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.push()
 	case "m":
 		return m.merge()
+	case "s":
+		return m.sync()
+	case "M":
+		return m.createMirror()
+	case "c":
+		return m.clone()
+	case "u":
+		return m.pull()
+	case "o":
+		return m.openWeb()
+	case "y":
+		return m.copyURL()
+	case "d":
+		return m.showDetails()
+	case "D":
+		return m.deleteBranch()
+	case "b":
+		return m.newBranch()
+	case "F":
+		return m.fetchAll()
+	case "!":
+		m.onlyDirty = !m.onlyDirty
+		m.rebuild()
+		if m.onlyDirty {
+			m.setStatus("showing only repos that need attention (press F to fetch everything first)", false)
+		} else {
+			m.setStatus("showing all repos", false)
+		}
 	}
 	return m, nil
 }
@@ -544,7 +677,11 @@ func (m Model) push() (tea.Model, tea.Cmd) {
 	m.setStatus("checking "+r.Key+"@"+b+"…", false)
 	return m, func() tea.Msg {
 		acts, err := m.e.PlanPush(m.ctx, r, b)
-		return planMsg{acts: acts, err: err}
+		ops := make([]*op, len(acts))
+		for i, a := range acts {
+			ops[i] = m.actionOp(a)
+		}
+		return planMsg{ops: ops, err: err}
 	}
 }
 
@@ -572,7 +709,7 @@ func (m Model) merge() (tea.Model, tea.Cmd) {
 		if err != nil {
 			return planMsg{err: err}
 		}
-		return planMsg{acts: []*core.Action{act}}
+		return planMsg{ops: []*op{m.actionOp(act)}}
 	}
 }
 
@@ -636,6 +773,9 @@ func (m *Model) rebuild() {
 				continue
 			}
 			rs := m.repos[r.Key]
+			if m.onlyDirty && !needsAttention(rs) {
+				continue
+			}
 			var branches []core.BranchStatus
 			if rs != nil {
 				branches = rs.branches
@@ -704,6 +844,9 @@ func (m Model) View() string {
 	if m.showHidden {
 		head += stDim.Render("  [showing hidden]")
 	}
+	if m.onlyDirty {
+		head += stWarn.Render("  [only needing attention]")
+	}
 	head += stDim.Render("   ? help")
 	b.WriteString(ansi.Truncate(head, m.width, "…") + "\n")
 
@@ -721,6 +864,16 @@ func (m Model) View() string {
 	}
 	b.WriteString(ansi.Truncate(m.footer(), m.width, "…"))
 	return b.String()
+}
+
+func (m Model) attentionCount(acctID string) int {
+	n := 0
+	for _, r := range m.e.Repos(acctID) {
+		if m.visible(r) && needsAttention(m.repos[r.Key]) {
+			n++
+		}
+	}
+	return n
 }
 
 func (m Model) anyLoading() bool {
@@ -758,7 +911,7 @@ func (m Model) footer() string {
 	case m.filter.Value() != "":
 		return stDim.Render("filter: " + m.filter.Value() + "  (esc clears)")
 	}
-	return stDim.Render("enter open · p push · m mark/merge · r refresh · / filter · . hidden · q quit")
+	return stDim.Render("enter open · p push · u pull · m merge · s sync · d details · F fetch all · ! attention · ? help")
 }
 
 func (m Model) renderRow(r row) string {
@@ -777,6 +930,9 @@ func (m Model) renderRow(r row) string {
 			}
 		}
 		s += stDim.Render(fmt.Sprintf("  %d %s", n, plural(n, "repo", "repos")))
+		if k := m.attentionCount(r.acctID); k > 0 {
+			s += stWarn.Render(fmt.Sprintf("  · %d need attention", k))
+		}
 		switch {
 		case st.err != nil && (errors.Is(st.err, auth.ErrReloginNeeded) || errors.Is(st.err, hosts.ErrUnauthorized)):
 			s += "  " + stBad.Render("✗ re-login needed (e)")
@@ -814,6 +970,11 @@ func (m Model) renderRepo(r row) string {
 		if len(cl) > 1 {
 			s += stWarn.Render(fmt.Sprintf(" (%d clones)", len(cl)))
 		}
+	}
+	if out, div := summaryOf(rs); div > 0 {
+		s += "  " + stBad.Render(fmt.Sprintf("≠%d", out))
+	} else if out > 0 {
+		s += "  " + stWarn.Render(fmt.Sprintf("≠%d", out))
 	}
 	switch {
 	case rs.loading:
@@ -922,8 +1083,8 @@ func tildify(p string) string {
 
 func (m Model) modalView() string {
 	w := m.width - 8
-	if w > 90 {
-		w = 90
+	if w > 100 {
+		w = 100
 	}
 	if w < 30 {
 		w = 30
@@ -931,32 +1092,42 @@ func (m Model) modalView() string {
 	box := stModal.Width(w)
 	switch m.modal {
 	case confirmModal:
-		a := m.confirm
-		lines := []string{stTitle.Render("Confirm"), ""}
-		if a.DstSHA == "" {
-			lines = append(lines, "Create branch "+stRepo.Render(a.To))
-		} else {
-			lines = append(lines, fmt.Sprintf("Fast-forward %s by %d commit(s)", stRepo.Render(a.To), a.Count))
+		o := m.confirm
+		head := stTitle.Render("Confirm")
+		if o.danger {
+			head = stBad.Render("Confirm — destructive")
+			box = box.BorderForeground(lipgloss.Color("9"))
 		}
-		lines = append(lines,
-			"",
-			"  from  "+a.From+"  "+stOK.Render(shortSHA(a.SrcSHA)),
-			"  to    "+a.To+"  "+stDim.Render(orNew(shortSHA(a.DstSHA)))+" → "+stOK.Render(shortSHA(a.SrcSHA)),
-		)
-		if a.Kind == core.LocalPush {
-			lines = append(lines, "", stDim.Render("Pushed from your local clone with your own git/SSH setup."))
+		lines := []string{head, "", stRepo.Render(o.title)}
+		if len(o.lines) > 0 {
+			lines = append(lines, "")
+			lines = append(lines, o.lines...)
 		}
 		lines = append(lines, "", "Proceed? "+stRepo.Render("[y/N]"))
 		return box.Render(strings.Join(lines, "\n"))
 	case chooseModal:
-		lines := []string{stTitle.Render("Which copy should be updated?"), ""}
-		for i, a := range m.choices {
-			lines = append(lines, fmt.Sprintf("  %d  %s", i+1, a.Summary()))
+		lines := []string{stTitle.Render("Choose one"), ""}
+		for i, o := range m.choices {
+			lines = append(lines, fmt.Sprintf("  %d  %s", i+1, o.title))
 		}
 		lines = append(lines, "", stDim.Render("press a number, any other key cancels"))
 		return box.Render(strings.Join(lines, "\n"))
 	case errorModal:
 		return box.BorderForeground(lipgloss.Color("9")).Render(stBad.Render("Error") + "\n\n" + m.errText + "\n\n" + stDim.Render("any key closes"))
+	case detailsModal:
+		h := m.height - 6
+		if h < 5 {
+			h = 5
+		}
+		end := m.detailTop + h
+		if end > len(m.details) {
+			end = len(m.details)
+		}
+		return box.Render(strings.Join(m.details[m.detailTop:end], "\n"))
+	case inputModal:
+		return box.Render(stTitle.Render("New branch") + "\n\n" +
+			"from " + stRepo.Render(m.inputFor.repo.Key+"@"+m.inputFor.branch) + "\n\n" +
+			m.input.View() + "\n\n" + stDim.Render("enter creates it on the remote · esc cancels"))
 	}
 	return box.Render(helpText)
 }
@@ -970,19 +1141,24 @@ func orNew(s string) string {
 
 const helpText = `gam — keys
 
-  ↑/↓ k/j      move            pgup/pgdn  page
-  enter/→/l    open/close      ←/h        close / go to parent
-  /            filter          .          show archived & forks
-  r            refresh row     R          refresh everything
-  p            push branch to whichever side is behind (mirror or remote)
-  m            mark source branch; m on another branch fast-forwards it
-  esc          clear mark/filter            e  show error on row
-  q            quit
+Move     ↑/↓ k/j  pgup/pgdn  g/G      enter/→ open   ←/h close / parent
+View     /  filter    .  show archived & forks    !  only repos needing attention
+         r  refresh row   R  refresh everything   F  fetch every repo
+         d  branch details (commits that differ)  e  show error on row
+         o  open in browser   y  copy clone URL   ?  help   q  quit
+
+Branch   p  push: update whichever copy is behind (mirror, or remote from your clone)
+         u  pull: fast-forward your local clone from the remote
+         m  mark source; m on another branch fast-forwards it (any repo, any host)
+         b  new branch from this one    D  delete this remote branch
+Repo     s  sync: bring every branch of repo and mirror level
+         M  create a mirror on another account and push everything
+         c  clone (HTTPS through gam — no SSH key needed)
 
 Badges   ⇄ mirror   L local clone
   ✓ in sync   ↑n this side ahead   ↓n other side ahead
   ⚠a/b diverged (refused)   + missing there   — none
-  Dimmed badges have not been refreshed yet this session.
+  ≠n on a repo: n branches need attention. Dimmed = not refreshed yet.
 
 gam only fast-forwards. It never force-pushes.
 

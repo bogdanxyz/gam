@@ -20,10 +20,26 @@ func TestMain(m *testing.M) {
 
 var ctx = context.Background()
 
-type fakeClient struct{ repos []hosts.Repo }
+// fakeClient serves an account's repos from the world and creates new bare
+// remotes on CreateRepo.
+type fakeClient struct {
+	t    *testing.T
+	w    *world
+	acct config.Account
+}
 
-func (f fakeClient) WhoAmI(context.Context) (string, error)           { return "alice", nil }
-func (f fakeClient) OwnedRepos(context.Context) ([]hosts.Repo, error) { return f.repos, nil }
+func (f fakeClient) WhoAmI(context.Context) (string, error) { return "alice", nil }
+func (f fakeClient) ListRepos(context.Context) ([]hosts.Repo, error) {
+	return f.w.repos[f.acct.ID], nil
+}
+func (f fakeClient) CreateRepo(_ context.Context, n hosts.NewRepo) (hosts.Repo, error) {
+	r := testgit.New(f.t)
+	rp := repo(f.acct, n.Name, r)
+	rp.Private = n.Private
+	f.w.repos[f.acct.ID] = append(f.w.repos[f.acct.ID], rp)
+	f.w.remotes[rp.Key] = r
+	return rp, nil
+}
 
 type fakeTokens struct{}
 
@@ -41,8 +57,9 @@ func repo(acct config.Account, name string, r *testgit.Remote) hosts.Repo {
 
 // world is two accounts with fake remotes behind them.
 type world struct {
-	e     *Engine
-	repos map[string][]hosts.Repo
+	e       *Engine
+	repos   map[string][]hosts.Repo
+	remotes map[string]*testgit.Remote
 }
 
 func newWorld(t *testing.T, cfg *config.Config) *world {
@@ -52,9 +69,9 @@ func newWorld(t *testing.T, cfg *config.Config) *world {
 	}
 	cfg.Accounts = []config.Account{ghAcct, glAcct}
 	cfg.ScanRoots = []string{filepath.Join(t.TempDir(), "none")}
-	w := &world{repos: map[string][]hosts.Repo{}}
+	w := &world{repos: map[string][]hosts.Repo{}, remotes: map[string]*testgit.Remote{}}
 	w.e = New(cfg, t.TempDir(), fakeTokens{})
-	w.e.NewClient = func(a config.Account, _ hosts.TokenFunc) hosts.Client { return fakeClient{w.repos[a.ID]} }
+	w.e.NewClient = func(a config.Account, _ hosts.TokenFunc) hosts.Client { return fakeClient{t: t, w: w, acct: a} }
 	return w
 }
 

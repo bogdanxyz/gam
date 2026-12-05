@@ -16,6 +16,8 @@ func Isolate() {
 		"GIT_CONFIG_GLOBAL": os.DevNull, "GIT_CONFIG_NOSYSTEM": "1",
 		"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
 		"GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com",
+		// Hardened setting some users have: bare repos only with an explicit --git-dir.
+		"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.bareRepository", "GIT_CONFIG_VALUE_0": "explicit",
 	} {
 		os.Setenv(k, v)
 	}
@@ -34,8 +36,7 @@ func Git(t testing.TB, dir string, args ...string) string {
 }
 
 func refExists(dir, ref string) bool {
-	c := exec.Command("git", "rev-parse", "--verify", "-q", ref)
-	c.Dir = dir
+	c := exec.Command("git", "--git-dir="+gitDir(dir), "rev-parse", "--verify", "-q", ref)
 	return c.Run() == nil
 }
 
@@ -62,7 +63,7 @@ func CloneOf(t testing.TB, src *Remote) *Remote {
 	t.Helper()
 	o := New(t)
 	Git(t, o.Work, "fetch", "-q", src.Bare, "+refs/heads/*:refs/remotes/src/*")
-	for _, b := range strings.Fields(Git(t, src.Bare, "for-each-ref", "--format=%(refname:short)", "refs/heads")) {
+	for _, b := range strings.Fields(Git(t, "", "--git-dir="+src.Bare, "for-each-ref", "--format=%(refname:short)", "refs/heads")) {
 		Git(t, o.Work, "push", "-q", "origin", "refs/remotes/src/"+b+":refs/heads/"+b)
 	}
 	return o
@@ -97,5 +98,13 @@ func (r *Remote) Head(branch string) string {
 	if !refExists(r.Bare, "refs/heads/"+branch) {
 		return ""
 	}
-	return Git(r.t, r.Bare, "rev-parse", "refs/heads/"+branch)
+	return Git(r.t, "", "--git-dir="+r.Bare, "rev-parse", "refs/heads/"+branch)
+}
+
+// gitDir returns the git directory of a work tree or bare repo path.
+func gitDir(p string) string {
+	if fi, err := os.Stat(filepath.Join(p, ".git")); err == nil && fi.IsDir() {
+		return filepath.Join(p, ".git")
+	}
+	return p
 }

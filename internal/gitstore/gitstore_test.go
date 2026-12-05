@@ -7,21 +7,13 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"gam/internal/testgit"
 )
 
 func TestMain(m *testing.M) {
-	isolateGit()
+	testgit.Isolate() // includes safe.bareRepository=explicit
 	os.Exit(m.Run())
-}
-
-// isolateGit makes every git process in tests ignore the developer's config.
-func isolateGit() {
-	os.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
-	os.Setenv("GIT_CONFIG_NOSYSTEM", "1")
-	os.Setenv("GIT_AUTHOR_NAME", "t")
-	os.Setenv("GIT_AUTHOR_EMAIL", "t@example.com")
-	os.Setenv("GIT_COMMITTER_NAME", "t")
-	os.Setenv("GIT_COMMITTER_EMAIL", "t@example.com")
 }
 
 func git(t *testing.T, dir string, args ...string) string {
@@ -84,6 +76,9 @@ func (r *fakeRemote) commitOn(branch, msg string) string {
 func refExists(dir, ref string) bool {
 	c := exec.Command("git", "rev-parse", "--verify", "-q", ref)
 	c.Dir = dir
+	if strings.HasSuffix(dir, ".git") { // bare: must be explicit under safe.bareRepository
+		c = exec.Command("git", "--git-dir="+dir, "rev-parse", "--verify", "-q", ref)
+	}
 	return c.Run() == nil
 }
 
@@ -95,7 +90,7 @@ func hasCommits(dir string) bool {
 
 func (r *fakeRemote) head(branch string) string {
 	r.t.Helper()
-	return git(r.t, r.Bare, "rev-parse", "refs/heads/"+branch)
+	return git(r.t, "", "--git-dir="+r.Bare, "rev-parse", "refs/heads/"+branch)
 }
 
 func openStore(t *testing.T) *Store {

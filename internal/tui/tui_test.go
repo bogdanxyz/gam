@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,10 +22,28 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-type fakeClient struct{ repos []hosts.Repo }
+type fakeClient struct {
+	t     *testing.T
+	acct  config.Account
+	repos map[string][]hosts.Repo
+	made  map[string]*testgit.Remote
+}
 
-func (f fakeClient) WhoAmI(context.Context) (string, error)           { return "alice", nil }
-func (f fakeClient) OwnedRepos(context.Context) ([]hosts.Repo, error) { return f.repos, nil }
+func (f fakeClient) WhoAmI(context.Context) (string, error) { return "alice", nil }
+func (f fakeClient) ListRepos(context.Context) ([]hosts.Repo, error) {
+	return f.repos[f.acct.ID], nil
+}
+func (f fakeClient) CreateRepo(_ context.Context, n hosts.NewRepo) (hosts.Repo, error) {
+	if f.made == nil {
+		return hosts.Repo{}, errors.New("not supported in this fake")
+	}
+	r := testgit.New(f.t)
+	rp := hosts.Repo{Key: f.acct.Host() + ":alice/" + n.Name, Path: "alice/" + n.Name, Name: n.Name,
+		CloneURL: r.Bare, AccountID: f.acct.ID, Private: n.Private}
+	f.repos[f.acct.ID] = append(f.repos[f.acct.ID], rp)
+	f.made[rp.Key] = r
+	return rp, nil
+}
 
 type fakeTokens struct{}
 
@@ -33,7 +52,11 @@ func (fakeTokens) Token(context.Context, config.Account) (string, error) { retur
 var (
 	ghAcct = config.Account{ID: "github.com/alice", Kind: config.KindGitHub, BaseURL: "https://github.com", User: "alice"}
 	glAcct = config.Account{ID: "gitlab.com/alice", Kind: config.KindGitLab, BaseURL: "https://gitlab.com", User: "alice"}
+	cbAcct = config.Account{ID: "codeberg.org/alice", Kind: config.KindGitea, BaseURL: "https://codeberg.org", User: "alice"}
 )
+
+// made collects repos created through the fake CreateRepo.
+var made map[string]*testgit.Remote
 
 func setup(t *testing.T) (*core.Engine, *testgit.Remote, *testgit.Remote) {
 	t.Helper()
@@ -51,9 +74,13 @@ func setup(t *testing.T) (*core.Engine, *testgit.Remote, *testgit.Remote) {
 		ghAcct.ID: {mk(ghAcct, gh, false)},
 		glAcct.ID: {mk(glAcct, gl, false), {Key: "gitlab.com:alice/old", Path: "alice/old", Name: "old", Archived: true, AccountID: glAcct.ID}},
 	}
-	cfg := &config.Config{Accounts: []config.Account{ghAcct, glAcct}, ScanRoots: []string{filepath.Join(t.TempDir(), "none")}}
+	cfg := &config.Config{Accounts: []config.Account{ghAcct, glAcct, cbAcct}, ScanRoots: []string{filepath.Join(t.TempDir(), "none")},
+		CloneDir: t.TempDir()}
 	e := core.New(cfg, t.TempDir(), fakeTokens{})
-	e.NewClient = func(a config.Account, _ hosts.TokenFunc) hosts.Client { return fakeClient{repos[a.ID]} }
+	made = map[string]*testgit.Remote{}
+	e.NewClient = func(a config.Account, _ hosts.TokenFunc) hosts.Client {
+		return fakeClient{t: t, acct: a, repos: repos, made: made}
+	}
 	return e, gh, gl
 }
 
@@ -70,7 +97,7 @@ func drain(t *testing.T, m Model, cmd tea.Cmd) Model {
 		switch msg := c().(type) {
 		case tea.BatchMsg:
 			queue = append(queue, msg...)
-		case reposMsg, scanMsg, branchesMsg, planMsg, execMsg:
+		case reposMsg, scanMsg, branchesMsg, planMsg, execMsg, detailsMsg, infoMsg:
 			nm, next := m.Update(msg)
 			m = nm.(Model)
 			queue = append(queue, next)
@@ -90,6 +117,8 @@ func press(t *testing.T, m Model, keys ...string) Model {
 			msg = tea.KeyMsg{Type: tea.KeyDown}
 		case "esc":
 			msg = tea.KeyMsg{Type: tea.KeyEsc}
+		case "type:":
+			continue
 		default:
 			msg = tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(k)}
 		}
@@ -203,4 +232,138 @@ func TestFilterFindsBranch(t *testing.T) {
 	if m.filter.Value() != "" {
 		t.Fatal("esc did not clear filter")
 	}
+}
+
+func typeText(t *testing.T, m Model, text string) Model {
+	t.Helper()
+	nm, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(text)})
+	return drain(t, nm.(Model), cmd)
+}
+
+func TestSyncWholeRepo(t *testing.T) {
+	e, gh, gl := setup(t)
+	m := start(t, e)
+	m = goTo(t, m, repoRow, ghAcct.ID, "")
+	m = press(t, m, "enter") // fetch to get summaries
+	if !strings.Contains(screen(m), "≠2") {
+		t.Fatalf("repo summary missing:\n%s", screen(m))
+	}
+	m = press(t, m, "s")
+	if m.modal != confirmModal || !strings.Contains(screen(m), "2 branch(es)") {
+		t.Fatalf("no sync dialog:\n%s", screen(m))
+	}
+	m = press(t, m, "y")
+	if gl.Head("main") != gh.Head("main") || gl.Head("feat") != gh.Head("feat") {
+		t.Fatalf("not synced; status=%q", m.status)
+	}
+}
+
+func TestDetailsShowsCommitsMissingOnMirror(t *testing.T) {
+	e, _, _ := setup(t)
+	m := start(t, e)
+	m = goTo(t, m, repoRow, ghAcct.ID, "")
+	m = press(t, m, "enter")
+	m = goTo(t, m, branchRow, ghAcct.ID, "main")
+	m = press(t, m, "d")
+	s := screen(m)
+	if m.modal != detailsModal || !strings.Contains(s, "ahead on github") || !strings.Contains(s, "Only here") {
+		t.Fatalf("details:\n%s", s)
+	}
+	m = press(t, m, "q") // any key closes
+	if m.modal != noModal {
+		t.Fatal("details did not close")
+	}
+}
+
+func TestNewBranchAndDelete(t *testing.T) {
+	e, gh, _ := setup(t)
+	m := start(t, e)
+	m = goTo(t, m, repoRow, ghAcct.ID, "")
+	m = press(t, m, "enter")
+	m = goTo(t, m, branchRow, ghAcct.ID, "feat")
+	m = press(t, m, "b")
+	if m.modal != inputModal {
+		t.Fatal("no input prompt")
+	}
+	m = typeText(t, m, "release")
+	m = press(t, m, "enter")
+	if gh.Head("release") != gh.Head("feat") {
+		t.Fatalf("branch not created; status=%q", m.status)
+	}
+	m = goTo(t, m, branchRow, ghAcct.ID, "release")
+	m = press(t, m, "D")
+	if m.modal != confirmModal || !m.confirm.danger {
+		t.Fatalf("no destructive confirm:\n%s", screen(m))
+	}
+	m = press(t, m, "y")
+	if gh.Head("release") != "" {
+		t.Fatalf("branch not deleted; status=%q", m.status)
+	}
+	m = goTo(t, m, branchRow, ghAcct.ID, "main")
+	m = press(t, m, "D")
+	if m.modal != noModal || !strings.Contains(m.status, "default branch") {
+		t.Fatalf("default branch delete should be refused; status=%q", m.status)
+	}
+}
+
+func TestAttentionFilterAndFetchAll(t *testing.T) {
+	e, _, _ := setup(t)
+	m := start(t, e)
+	m = press(t, m, "F")
+	if !strings.Contains(screen(m), "need attention") {
+		t.Fatalf("account attention count missing:\n%s", screen(m))
+	}
+	m = press(t, m, "!")
+	var repos []string
+	for _, r := range m.rows {
+		if r.kind == repoRow {
+			repos = append(repos, r.repoKey)
+		}
+	}
+	// both foo repos differ (github is ahead), nothing else exists
+	if len(repos) != 2 {
+		t.Fatalf("filtered repos = %v", repos)
+	}
+}
+
+func TestCreateMirrorOnThirdAccount(t *testing.T) {
+	e, gh, _ := setup(t)
+	m := start(t, e)
+	m = goTo(t, m, repoRow, ghAcct.ID, "")
+	m = press(t, m, "M")
+	if m.modal != confirmModal || !strings.Contains(screen(m), "codeberg.org/alice") {
+		t.Fatalf("mirror dialog:\n%s", screen(m))
+	}
+	m = press(t, m, "y")
+	r := made["codeberg.org:alice/foo"]
+	if r == nil || r.Head("main") != gh.Head("main") || r.Head("feat") != gh.Head("feat") {
+		t.Fatalf("mirror not created/pushed; status=%q", m.status)
+	}
+}
+
+func TestCloneThenPull(t *testing.T) {
+	e, gh, _ := setup(t)
+	m := start(t, e)
+	m = goTo(t, m, repoRow, ghAcct.ID, "")
+	m = press(t, m, "c", "y")
+	cl := e.Clones(mustRepo(t, e, "github.com:alice/foo"))
+	if len(cl) != 1 {
+		t.Fatalf("not cloned; status=%q", m.status)
+	}
+	want := gh.Commit("main", "newer")
+	m = press(t, m, "enter")
+	m = goTo(t, m, branchRow, ghAcct.ID, "main")
+	m = press(t, m, "u", "y")
+	if got := testgit.Git(t, cl[0].Path, "rev-parse", "HEAD"); got != want {
+		t.Fatalf("clone not updated; status=%q", m.status)
+	}
+}
+
+func mustRepo(t *testing.T, e *core.Engine, key string) hosts.Repo {
+	t.Helper()
+	r, ok := e.Repo(key)
+	if !ok {
+		t.Fatalf("no repo %s", key)
+	}
+	return r
 }

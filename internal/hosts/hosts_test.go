@@ -2,10 +2,12 @@ package hosts
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"gam/internal/config"
@@ -33,7 +35,7 @@ func TestGitLabPagingAndForks(t *testing.T) {
 	}))
 	defer srv.Close()
 	c := New(config.Account{ID: "a", Kind: config.KindGitLab, BaseURL: srv.URL}, tok, srv.Client())
-	repos, err := c.OwnedRepos(context.Background())
+	repos, err := c.ListRepos(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,11 +69,77 @@ func TestGitHubLinkPagingAndUnauthorized(t *testing.T) {
 	defer srv.Close()
 	srvURL = srv.URL
 	c := New(config.Account{ID: "a", Kind: config.KindGitHub, BaseURL: srv.URL}, tok, srv.Client())
-	repos, err := c.OwnedRepos(context.Background())
+	repos, err := c.ListRepos(context.Background())
 	if err != nil || len(repos) != 2 || repos[0].Key != config.HostOf(srv.URL)+":alice/foo" || !repos[1].Fork {
 		t.Fatalf("repos=%+v err=%v", repos, err)
 	}
 	if _, err := c.WhoAmI(context.Background()); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestGiteaOwnedFilterAndCreate(t *testing.T) {
+	var created map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/v1/user/repos" && r.Method == http.MethodGet:
+			fmt.Fprint(w, `[{"name":"mine","full_name":"alice/mine","clone_url":"https://cb/alice/mine.git","html_url":"https://cb/alice/mine","private":true,"owner":{"login":"Alice"}},
+			               {"name":"theirs","full_name":"org/theirs","owner":{"login":"org"}}]`)
+		case r.URL.Path == "/api/v1/user/repos" && r.Method == http.MethodPost:
+			json.NewDecoder(r.Body).Decode(&created)
+			w.WriteHeader(201)
+			fmt.Fprint(w, `{"name":"new","full_name":"alice/new","clone_url":"https://cb/alice/new.git","private":true,"owner":{"login":"alice"}}`)
+		}
+	}))
+	defer srv.Close()
+	acct := config.Account{ID: "cb/alice", Kind: config.KindGitea, BaseURL: srv.URL, User: "alice"}
+	c := New(acct, tok, srv.Client())
+	repos, err := c.ListRepos(context.Background())
+	if err != nil || len(repos) != 1 || repos[0].Name != "mine" || !repos[0].Private {
+		t.Fatalf("owned repos=%+v err=%v", repos, err)
+	}
+	acct.Include = config.IncludeAll
+	if all, _ := New(acct, tok, srv.Client()).ListRepos(context.Background()); len(all) != 2 {
+		t.Fatalf("include=all repos=%+v", all)
+	}
+	r, err := c.CreateRepo(context.Background(), NewRepo{Name: "new", Private: true})
+	if err != nil || r.Key != config.HostOf(srv.URL)+":alice/new" || created["private"] != true {
+		t.Fatalf("created=%+v r=%+v err=%v", created, r, err)
+	}
+	if GitUser(acct) != "alice" {
+		t.Fatal("gitea git user should be the login")
+	}
+}
+
+func TestGitLabCreateForbiddenExplainsScope(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(403)
+		fmt.Fprint(w, `{"error":"insufficient_scope"}`)
+	}))
+	defer srv.Close()
+	c := New(config.Account{Kind: config.KindGitLab, BaseURL: srv.URL}, tok, srv.Client())
+	_, err := c.CreateRepo(context.Background(), NewRepo{Name: "x"})
+	if !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "api") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestGitLabMembershipScope(t *testing.T) {
+	var q string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q = r.URL.RawQuery
+		fmt.Fprint(w, `[]`)
+	}))
+	defer srv.Close()
+	New(config.Account{Kind: config.KindGitLab, BaseURL: srv.URL, Include: config.IncludeAll}, tok, srv.Client()).ListRepos(context.Background())
+	if !strings.Contains(q, "membership=true") || strings.Contains(q, "owned=true") {
+		t.Fatalf("query = %s", q)
+	}
+}
+
+func TestBranchURL(t *testing.T) {
+	r := Repo{WebURL: "https://gitlab.com/a/b"}
+	if r.BranchURL(config.KindGitLab, "main") != "https://gitlab.com/a/b/-/tree/main" {
+		t.Fatal(r.BranchURL(config.KindGitLab, "main"))
 	}
 }
