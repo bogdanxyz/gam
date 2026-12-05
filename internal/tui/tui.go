@@ -1,0 +1,1001 @@
+// Package tui is the Bubble Tea view over core.Engine.
+package tui
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/charmbracelet/bubbles/spinner"
+	"github.com/charmbracelet/bubbles/textinput"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
+
+	"gam/internal/auth"
+	"gam/internal/core"
+	"gam/internal/gitstore"
+	"gam/internal/hosts"
+)
+
+// ---- state ----------------------------------------------------------------
+
+type rowKind int
+
+const (
+	acctRow rowKind = iota
+	repoRow
+	branchRow
+)
+
+type row struct {
+	kind    rowKind
+	acctID  string
+	repoKey string
+	branch  string
+}
+
+type acctState struct {
+	collapsed bool
+	loading   bool
+	err       error
+}
+
+type repoState struct {
+	expanded bool
+	loading  bool
+	loaded   bool
+	branches []core.BranchStatus
+	err      error // fetching the repo itself failed
+	warn     error // mirror or local clone failed
+}
+
+type modalKind int
+
+const (
+	noModal modalKind = iota
+	confirmModal
+	chooseModal
+	helpModal
+	errorModal
+)
+
+type mark struct {
+	repo   hosts.Repo
+	branch string
+}
+
+// Model is the root Bubble Tea model.
+type Model struct {
+	e      *core.Engine
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	accts map[string]*acctState
+	repos map[string]*repoState
+	rows  []row
+
+	cursor, offset int
+	width, height  int
+	showHidden     bool
+
+	filter    textinput.Model
+	filtering bool
+
+	mark    *mark
+	modal   modalKind
+	choices []*core.Action
+	confirm *core.Action
+	errText string
+
+	status    string
+	statusBad bool
+	busy      int
+	spin      spinner.Model
+}
+
+// New builds the model. The engine should already have LoadCache'd.
+func New(e *core.Engine) Model {
+	ctx, cancel := context.WithCancel(context.Background())
+	ti := textinput.New()
+	ti.Prompt = "/"
+	ti.Placeholder = "filter repos and branches"
+	sp := spinner.New()
+	sp.Spinner = spinner.MiniDot
+	m := Model{e: e, ctx: ctx, cancel: cancel, accts: map[string]*acctState{}, repos: map[string]*repoState{},
+		filter: ti, spin: sp, width: 100, height: 30}
+	for _, a := range e.Accounts() {
+		m.accts[a.ID] = &acctState{loading: true}
+	}
+	m.rebuild()
+	return m
+}
+
+// ---- messages and commands ------------------------------------------------
+
+type reposMsg struct {
+	acctID string
+	err    error
+}
+type scanMsg struct{ err error }
+type branchesMsg struct {
+	key      string
+	branches []core.BranchStatus
+	err      error
+	warn     error
+	fetched  bool // true when this came from a network fetch, not the cache
+}
+type planMsg struct {
+	acts []*core.Action
+	err  error
+}
+type execMsg struct {
+	act *core.Action
+	err error
+}
+
+func (m Model) refreshRepos(id string) tea.Cmd {
+	return func() tea.Msg { return reposMsg{acctID: id, err: m.e.RefreshRepos(m.ctx, id)} }
+}
+
+func (m Model) scan() tea.Cmd {
+	return func() tea.Msg { return scanMsg{err: m.e.ScanLocal()} }
+}
+
+func (m Model) cachedBranches(r hosts.Repo) tea.Cmd {
+	return func() tea.Msg {
+		bs, err := m.e.Branches(m.ctx, r)
+		return branchesMsg{key: r.Key, branches: bs, err: err}
+	}
+}
+
+func (m Model) fetch(r hosts.Repo) tea.Cmd {
+	return func() tea.Msg {
+		msg := branchesMsg{key: r.Key, fetched: true}
+		var fe *core.FetchError
+		if err := m.e.Fetch(m.ctx, r); errors.As(err, &fe) {
+			msg.err, msg.warn = fe.Main, fe.Side
+		} else if err != nil {
+			msg.err = err
+		}
+		bs, err := m.e.Branches(m.ctx, r)
+		if err != nil && msg.err == nil {
+			msg.err = err
+		}
+		msg.branches = bs
+		return msg
+	}
+}
+
+// Init starts the background refresh of every account and the clone scan.
+func (m Model) Init() tea.Cmd {
+	cmds := []tea.Cmd{m.spin.Tick, m.scan()}
+	for _, a := range m.e.Accounts() {
+		cmds = append(cmds, m.refreshRepos(a.ID))
+	}
+	return tea.Batch(cmds...)
+}
+
+// ---- update ---------------------------------------------------------------
+
+// Update handles messages.
+func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width, m.height = msg.Width, msg.Height
+		m.clampScroll()
+		return m, nil
+
+	case spinner.TickMsg:
+		var cmd tea.Cmd
+		m.spin, cmd = m.spin.Update(msg)
+		return m, cmd
+
+	case reposMsg:
+		st := m.acct(msg.acctID)
+		st.loading, st.err = false, msg.err
+		var cmds []tea.Cmd
+		// Show cached branches for repos the user already expanded.
+		for _, r := range m.e.Repos(msg.acctID) {
+			if rs := m.repos[r.Key]; rs != nil && rs.expanded && !rs.loaded {
+				cmds = append(cmds, m.cachedBranches(r))
+			}
+		}
+		m.rebuild()
+		return m, tea.Batch(cmds...)
+
+	case scanMsg:
+		if msg.err != nil {
+			m.setStatus("scanning local clones failed: "+msg.err.Error(), true)
+		}
+		m.rebuild()
+		return m, nil
+
+	case branchesMsg:
+		rs := m.repo(msg.key)
+		rs.branches, rs.loaded = msg.branches, true
+		if msg.fetched {
+			rs.err, rs.warn, rs.loading = msg.err, msg.warn, false
+		} else if msg.err != nil {
+			rs.err = msg.err
+		}
+		m.rebuild()
+		return m, nil
+
+	case planMsg:
+		m.busy--
+		if msg.err != nil {
+			m.setStatus(msg.err.Error(), true)
+			return m, nil
+		}
+		m.setStatus("", false)
+		if len(msg.acts) == 1 {
+			m.confirm, m.modal = msg.acts[0], confirmModal
+		} else {
+			m.choices, m.modal = msg.acts, chooseModal
+		}
+		return m, nil
+
+	case execMsg:
+		m.busy--
+		var cmds []tea.Cmd
+		for _, r := range msg.act.Touched() {
+			cmds = append(cmds, m.cachedBranches(r))
+		}
+		if msg.err != nil {
+			m.setStatus("✗ "+msg.err.Error(), true)
+		} else {
+			m.setStatus("✓ "+msg.act.Summary(), false)
+			m.mark = nil
+		}
+		return m, tea.Batch(cmds...)
+
+	case tea.KeyMsg:
+		return m.key(msg)
+	}
+	return m, nil
+}
+
+func (m *Model) setStatus(s string, bad bool) { m.status, m.statusBad = s, bad }
+
+func (m *Model) acct(id string) *acctState {
+	if m.accts[id] == nil {
+		m.accts[id] = &acctState{}
+	}
+	return m.accts[id]
+}
+
+func (m *Model) repo(key string) *repoState {
+	if m.repos[key] == nil {
+		m.repos[key] = &repoState{}
+	}
+	return m.repos[key]
+}
+
+func (m Model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if k.String() == "ctrl+c" {
+		m.cancel()
+		return m, tea.Quit
+	}
+	switch m.modal {
+	case helpModal, errorModal:
+		m.modal = noModal
+		return m, nil
+	case confirmModal:
+		m.modal = noModal
+		if k.String() == "y" || k.String() == "Y" {
+			act := m.confirm
+			m.busy++
+			m.setStatus("pushing… "+act.Summary(), false)
+			return m, func() tea.Msg { return execMsg{act: act, err: m.e.Execute(m.ctx, act)} }
+		}
+		m.setStatus("cancelled", false)
+		return m, nil
+	case chooseModal:
+		s := k.String()
+		if len(s) == 1 && s[0] >= '1' && s[0] <= '9' && int(s[0]-'1') < len(m.choices) {
+			m.confirm, m.modal = m.choices[s[0]-'1'], confirmModal
+			return m, nil
+		}
+		m.modal = noModal
+		m.setStatus("cancelled", false)
+		return m, nil
+	}
+
+	if m.filtering {
+		switch k.String() {
+		case "enter":
+			m.filtering = false
+			m.filter.Blur()
+		case "esc":
+			m.filtering = false
+			m.filter.Blur()
+			m.filter.SetValue("")
+		default:
+			var cmd tea.Cmd
+			m.filter, cmd = m.filter.Update(k)
+			m.rebuild()
+			return m, cmd
+		}
+		m.rebuild()
+		return m, nil
+	}
+
+	switch k.String() {
+	case "q":
+		m.cancel()
+		return m, tea.Quit
+	case "up", "k":
+		m.move(-1)
+	case "down", "j":
+		m.move(1)
+	case "pgup":
+		m.move(-m.viewHeight())
+	case "pgdown":
+		m.move(m.viewHeight())
+	case "home", "g":
+		m.move(-len(m.rows))
+	case "end", "G":
+		m.move(len(m.rows))
+	case "enter", " ", "right", "l":
+		return m.toggle(true)
+	case "left", "h":
+		return m.collapseOrParent()
+	case "/":
+		m.filtering = true
+		m.filter.Focus()
+		return m, textinput.Blink
+	case ".":
+		m.showHidden = !m.showHidden
+		m.rebuild()
+		if m.showHidden {
+			m.setStatus("showing archived repos and forks", false)
+		} else {
+			m.setStatus("hiding archived repos and forks", false)
+		}
+	case "esc":
+		switch {
+		case m.mark != nil:
+			m.mark = nil
+			m.setStatus("mark cleared", false)
+		case m.filter.Value() != "":
+			m.filter.SetValue("")
+			m.rebuild()
+		}
+	case "?":
+		m.modal = helpModal
+	case "e":
+		if s := m.errorOf(m.current()); s != "" {
+			m.errText, m.modal = s, errorModal
+		} else {
+			m.setStatus("no error on this row", false)
+		}
+	case "r":
+		return m.refreshCurrent()
+	case "R":
+		return m.refreshAll()
+	case "p":
+		return m.push()
+	case "m":
+		return m.merge()
+	}
+	return m, nil
+}
+
+func (m *Model) current() (row, bool) {
+	if m.cursor < 0 || m.cursor >= len(m.rows) {
+		return row{}, false
+	}
+	return m.rows[m.cursor], true
+}
+
+func (m *Model) move(d int) {
+	m.cursor += d
+	if m.cursor >= len(m.rows) {
+		m.cursor = len(m.rows) - 1
+	}
+	if m.cursor < 0 {
+		m.cursor = 0
+	}
+	m.clampScroll()
+}
+
+func (m *Model) viewHeight() int {
+	h := m.height - 3 // header, blank status line, footer
+	if h < 1 {
+		h = 1
+	}
+	return h
+}
+
+func (m *Model) clampScroll() {
+	vh := m.viewHeight()
+	if m.cursor < m.offset {
+		m.offset = m.cursor
+	}
+	if m.cursor >= m.offset+vh {
+		m.offset = m.cursor - vh + 1
+	}
+	if m.offset < 0 {
+		m.offset = 0
+	}
+}
+
+func (m Model) toggle(open bool) (tea.Model, tea.Cmd) {
+	cur, ok := m.current()
+	if !ok {
+		return m, nil
+	}
+	switch cur.kind {
+	case acctRow:
+		st := m.acct(cur.acctID)
+		st.collapsed = !st.collapsed
+	case repoRow:
+		rs := m.repo(cur.repoKey)
+		rs.expanded = !rs.expanded
+		if rs.expanded {
+			r, ok := m.e.Repo(cur.repoKey)
+			if !ok {
+				break
+			}
+			m.rebuild()
+			return m, m.expandCmds(r, rs)
+		}
+	}
+	m.rebuild()
+	return m, nil
+}
+
+// expandCmds shows cached branches now and fetches fresh ones in the background.
+func (m Model) expandCmds(r hosts.Repo, rs *repoState) tea.Cmd {
+	cmds := []tea.Cmd{}
+	if !rs.loaded {
+		cmds = append(cmds, m.cachedBranches(r))
+	}
+	if !m.e.Fresh(r) && !rs.loading {
+		rs.loading = true
+		cmds = append(cmds, m.fetch(r))
+	}
+	return tea.Batch(cmds...)
+}
+
+func (m Model) collapseOrParent() (tea.Model, tea.Cmd) {
+	cur, ok := m.current()
+	if !ok {
+		return m, nil
+	}
+	switch {
+	case cur.kind == repoRow && m.repo(cur.repoKey).expanded:
+		m.repo(cur.repoKey).expanded = false
+	case cur.kind == acctRow && !m.acct(cur.acctID).collapsed:
+		m.acct(cur.acctID).collapsed = true
+	default:
+		parent := acctRow
+		if cur.kind == branchRow {
+			parent = repoRow
+		}
+		for i := m.cursor - 1; i >= 0; i-- {
+			if m.rows[i].kind == parent {
+				m.cursor = i
+				break
+			}
+		}
+	}
+	m.rebuild()
+	return m, nil
+}
+
+func (m Model) refreshCurrent() (tea.Model, tea.Cmd) {
+	cur, ok := m.current()
+	if !ok {
+		return m, nil
+	}
+	if cur.kind == acctRow {
+		m.acct(cur.acctID).loading = true
+		m.setStatus("refreshing "+cur.acctID, false)
+		return m, m.refreshRepos(cur.acctID)
+	}
+	r, ok := m.e.Repo(cur.repoKey)
+	if !ok {
+		return m, nil
+	}
+	m.repo(r.Key).loading = true
+	m.setStatus("fetching "+r.Key, false)
+	return m, m.fetch(r)
+}
+
+func (m Model) refreshAll() (tea.Model, tea.Cmd) {
+	cmds := []tea.Cmd{m.scan()}
+	for _, a := range m.e.Accounts() {
+		m.acct(a.ID).loading = true
+		cmds = append(cmds, m.refreshRepos(a.ID))
+	}
+	for key, rs := range m.repos {
+		if rs.expanded {
+			if r, ok := m.e.Repo(key); ok {
+				rs.loading = true
+				cmds = append(cmds, m.fetch(r))
+			}
+		}
+	}
+	m.setStatus("refreshing everything", false)
+	return m, tea.Batch(cmds...)
+}
+
+func (m Model) branchAtCursor() (hosts.Repo, string, bool) {
+	cur, ok := m.current()
+	if !ok || cur.kind != branchRow {
+		return hosts.Repo{}, "", false
+	}
+	r, ok := m.e.Repo(cur.repoKey)
+	return r, cur.branch, ok
+}
+
+func (m Model) push() (tea.Model, tea.Cmd) {
+	r, b, ok := m.branchAtCursor()
+	if !ok {
+		m.setStatus("select a branch to push", true)
+		return m, nil
+	}
+	m.busy++
+	m.setStatus("checking "+r.Key+"@"+b+"…", false)
+	return m, func() tea.Msg {
+		acts, err := m.e.PlanPush(m.ctx, r, b)
+		return planMsg{acts: acts, err: err}
+	}
+}
+
+func (m Model) merge() (tea.Model, tea.Cmd) {
+	r, b, ok := m.branchAtCursor()
+	if !ok {
+		m.setStatus("select a branch: m marks the source, then m on the target", true)
+		return m, nil
+	}
+	if m.mark == nil {
+		m.mark = &mark{repo: r, branch: b}
+		m.setStatus("", false)
+		return m, nil
+	}
+	if m.mark.repo.Key == r.Key && m.mark.branch == b {
+		m.mark = nil
+		m.setStatus("mark cleared", false)
+		return m, nil
+	}
+	src := *m.mark
+	m.busy++
+	m.setStatus("checking "+src.repo.Key+"@"+src.branch+" → "+r.Key+"@"+b+"…", false)
+	return m, func() tea.Msg {
+		act, err := m.e.PlanMerge(m.ctx, src.repo, src.branch, r, b)
+		if err != nil {
+			return planMsg{err: err}
+		}
+		return planMsg{acts: []*core.Action{act}}
+	}
+}
+
+func (m Model) errorOf(cur row, ok bool) string {
+	if !ok {
+		return ""
+	}
+	switch cur.kind {
+	case acctRow:
+		if err := m.acct(cur.acctID).err; err != nil {
+			return cur.acctID + "\n\n" + explain(err, cur.acctID)
+		}
+	default:
+		rs := m.repo(cur.repoKey)
+		var parts []string
+		if rs.err != nil {
+			parts = append(parts, rs.err.Error())
+		}
+		if rs.warn != nil {
+			parts = append(parts, rs.warn.Error())
+		}
+		if len(parts) > 0 {
+			return cur.repoKey + "\n\n" + strings.Join(parts, "\n\n")
+		}
+	}
+	return ""
+}
+
+func explain(err error, acctID string) string {
+	if errors.Is(err, auth.ErrReloginNeeded) || errors.Is(err, hosts.ErrUnauthorized) {
+		kind := "github"
+		if strings.Contains(acctID, "gitlab") {
+			kind = "gitlab"
+		}
+		return err.Error() + "\n\nRun:  gam login " + kind
+	}
+	return err.Error()
+}
+
+// ---- tree -----------------------------------------------------------------
+
+func (m *Model) visible(r hosts.Repo) bool {
+	return m.showHidden || (!r.Archived && !r.Fork)
+}
+
+// rebuild recomputes the flattened row list, keeping the cursor on the same item.
+func (m *Model) rebuild() {
+	var keep row
+	if cur, ok := m.current(); ok {
+		keep = cur
+	}
+	q := strings.ToLower(strings.TrimSpace(m.filter.Value()))
+	var rows []row
+	for _, a := range m.e.Accounts() {
+		rows = append(rows, row{kind: acctRow, acctID: a.ID})
+		if m.acct(a.ID).collapsed {
+			continue
+		}
+		for _, r := range m.e.Repos(a.ID) {
+			if !m.visible(r) {
+				continue
+			}
+			rs := m.repos[r.Key]
+			var branches []core.BranchStatus
+			if rs != nil {
+				branches = rs.branches
+			}
+			nameHit := q == "" || strings.Contains(strings.ToLower(r.Path), q)
+			var hits []core.BranchStatus
+			if !nameHit {
+				for _, b := range branches {
+					if strings.Contains(strings.ToLower(b.Name), q) {
+						hits = append(hits, b)
+					}
+				}
+				if len(hits) == 0 {
+					continue
+				}
+			}
+			rows = append(rows, row{kind: repoRow, acctID: a.ID, repoKey: r.Key})
+			show := branches
+			if !nameHit {
+				show = hits // force-open on branch matches
+			} else if rs == nil || !rs.expanded {
+				continue
+			}
+			for _, b := range show {
+				rows = append(rows, row{kind: branchRow, acctID: a.ID, repoKey: r.Key, branch: b.Name})
+			}
+		}
+	}
+	m.rows = rows
+	for i, r := range rows {
+		if r == keep {
+			m.cursor = i
+			m.clampScroll()
+			return
+		}
+	}
+	m.move(0)
+}
+
+// ---- view -----------------------------------------------------------------
+
+var (
+	stAcct   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("12"))
+	stRepo   = lipgloss.NewStyle().Bold(true)
+	stDim    = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
+	stOK     = lipgloss.NewStyle().Foreground(lipgloss.Color("10"))
+	stWarn   = lipgloss.NewStyle().Foreground(lipgloss.Color("11"))
+	stBad    = lipgloss.NewStyle().Foreground(lipgloss.Color("9"))
+	stNew    = lipgloss.NewStyle().Foreground(lipgloss.Color("14"))
+	stCursor = lipgloss.NewStyle().Reverse(true)
+	stMark   = lipgloss.NewStyle().Foreground(lipgloss.Color("13")).Bold(true)
+	stTitle  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("13"))
+	stModal  = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).Padding(1, 2).BorderForeground(lipgloss.Color("13"))
+)
+
+// View renders the screen.
+func (m Model) View() string {
+	if m.modal != noModal {
+		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, m.modalView())
+	}
+	var b strings.Builder
+	head := stTitle.Render("gam") + stDim.Render(fmt.Sprintf("  %d account(s)", len(m.e.Accounts())))
+	if m.busy > 0 || m.anyLoading() {
+		head += " " + m.spin.View()
+	}
+	if m.showHidden {
+		head += stDim.Render("  [showing hidden]")
+	}
+	head += stDim.Render("   ? help")
+	b.WriteString(ansi.Truncate(head, m.width, "…") + "\n")
+
+	vh := m.viewHeight()
+	for i := m.offset; i < len(m.rows) && i < m.offset+vh; i++ {
+		line := m.renderRow(m.rows[i])
+		line = ansi.Truncate(line, m.width, "…")
+		if i == m.cursor {
+			line = stCursor.Render(padRight(ansi.Strip(line), m.width))
+		}
+		b.WriteString(line + "\n")
+	}
+	for i := len(m.rows) - m.offset; i < vh; i++ {
+		b.WriteString("\n")
+	}
+	b.WriteString(ansi.Truncate(m.footer(), m.width, "…"))
+	return b.String()
+}
+
+func (m Model) anyLoading() bool {
+	for _, a := range m.accts {
+		if a.loading {
+			return true
+		}
+	}
+	for _, r := range m.repos {
+		if r.loading {
+			return true
+		}
+	}
+	return false
+}
+
+func padRight(s string, w int) string {
+	if n := ansi.StringWidth(s); n < w {
+		return s + strings.Repeat(" ", w-n)
+	}
+	return s
+}
+
+func (m Model) footer() string {
+	switch {
+	case m.filtering:
+		return m.filter.View()
+	case m.status != "":
+		if m.statusBad {
+			return stBad.Render(m.status)
+		}
+		return m.status
+	case m.mark != nil:
+		return stMark.Render("◆ "+m.mark.repo.Key+"@"+m.mark.branch) + " marked — move to the target branch and press m (esc cancels)"
+	case m.filter.Value() != "":
+		return stDim.Render("filter: " + m.filter.Value() + "  (esc clears)")
+	}
+	return stDim.Render("enter open · p push · m mark/merge · r refresh · / filter · . hidden · q quit")
+}
+
+func (m Model) renderRow(r row) string {
+	switch r.kind {
+	case acctRow:
+		st := m.acct(r.acctID)
+		arrow := "▾"
+		if st.collapsed {
+			arrow = "▸"
+		}
+		s := stAcct.Render(arrow + " " + r.acctID)
+		n := 0
+		for _, rp := range m.e.Repos(r.acctID) {
+			if m.visible(rp) {
+				n++
+			}
+		}
+		s += stDim.Render(fmt.Sprintf("  %d %s", n, plural(n, "repo", "repos")))
+		switch {
+		case st.err != nil && (errors.Is(st.err, auth.ErrReloginNeeded) || errors.Is(st.err, hosts.ErrUnauthorized)):
+			s += "  " + stBad.Render("✗ re-login needed (e)")
+		case st.err != nil:
+			s += "  " + stBad.Render("✗ (e)")
+		case st.loading:
+			s += " " + m.spin.View()
+		}
+		return s
+	case repoRow:
+		return m.renderRepo(r)
+	}
+	return m.renderBranch(r)
+}
+
+func (m Model) renderRepo(r row) string {
+	rp, _ := m.e.Repo(r.repoKey)
+	rs := m.repo(r.repoKey)
+	arrow := "▸"
+	if rs.expanded || (m.filter.Value() != "" && !strings.Contains(strings.ToLower(rp.Path), strings.ToLower(m.filter.Value()))) {
+		arrow = "▾"
+	}
+	s := "  " + arrow + " " + stRepo.Render(rp.Path)
+	if rp.Archived {
+		s += stDim.Render(" [archived]")
+	}
+	if rp.Fork {
+		s += stDim.Render(" [fork]")
+	}
+	if mir, ok := m.e.Mirror(rp); ok {
+		s += stDim.Render("  ⇄ " + mir.Key)
+	}
+	if cl := m.e.Clones(rp); len(cl) > 0 {
+		s += stDim.Render("  L " + tildify(cl[0].Path))
+		if len(cl) > 1 {
+			s += stWarn.Render(fmt.Sprintf(" (%d clones)", len(cl)))
+		}
+	}
+	switch {
+	case rs.loading:
+		s += " " + m.spin.View()
+	case rs.err != nil:
+		s += "  " + stBad.Render("✗ (e)")
+	case rs.warn != nil:
+		s += "  " + stWarn.Render("! (e)")
+	}
+	return s
+}
+
+func (m Model) renderBranch(r row) string {
+	rs := m.repo(r.repoKey)
+	rp, _ := m.e.Repo(r.repoKey)
+	var bs core.BranchStatus
+	width := 0
+	for _, b := range rs.branches {
+		if b.Name == r.branch {
+			bs = b
+		}
+		if l := ansi.StringWidth(b.Name); l > width {
+			width = l
+		}
+	}
+	if width > 40 {
+		width = 40
+	}
+	marker := "  "
+	if m.mark != nil && m.mark.repo.Key == r.repoKey && m.mark.branch == r.branch {
+		marker = stMark.Render("◆ ")
+	}
+	name := bs.Name
+	if ansi.StringWidth(name) > width {
+		name = ansi.Truncate(name, width, "…")
+	}
+	nameStyle := lipgloss.NewStyle()
+	if bs.Default {
+		nameStyle = nameStyle.Bold(true)
+	}
+	fresh := m.e.Fresh(rp)
+	s := "      " + marker + nameStyle.Render(padRight(name, width)) +
+		stDim.Render("  "+shortSHA(bs.SHA)+"  "+padRight(age(bs.Time), 4)) +
+		"  ⇄ " + padRight(badge(bs.Mirror, fresh), 6) +
+		"  L " + badge(bs.Local, fresh)
+	return s
+}
+
+func badge(b core.Badge, fresh bool) string {
+	if !b.Has {
+		return stDim.Render("—")
+	}
+	var txt string
+	var st lipgloss.Style
+	switch b.Rel.Kind {
+	case gitstore.Same:
+		txt, st = "✓", stOK
+	case gitstore.Ahead:
+		txt, st = fmt.Sprintf("↑%d", b.Rel.Ahead), stWarn
+	case gitstore.Behind:
+		txt, st = fmt.Sprintf("↓%d", b.Rel.Behind), stWarn
+	case gitstore.Diverged:
+		txt, st = fmt.Sprintf("⚠%d/%d", b.Rel.Ahead, b.Rel.Behind), stBad
+	case gitstore.OtherMissing, gitstore.SelfMissing:
+		txt, st = "+", stNew
+	default:
+		txt, st = "—", stDim
+	}
+	if !fresh {
+		st = stDim
+	}
+	return st.Render(txt)
+}
+
+func shortSHA(s string) string {
+	if len(s) > 7 {
+		return s[:7]
+	}
+	return s
+}
+
+func age(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	d := time.Since(t)
+	switch {
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	case d < 48*time.Hour:
+		return fmt.Sprintf("%dh", int(d.Hours()))
+	case d < 60*24*time.Hour:
+		return fmt.Sprintf("%dd", int(d.Hours()/24))
+	case d < 365*24*time.Hour:
+		return fmt.Sprintf("%dmo", int(d.Hours()/24/30))
+	}
+	return fmt.Sprintf("%dy", int(d.Hours()/24/365))
+}
+
+func tildify(p string) string {
+	if h := homeDir(); h != "" && strings.HasPrefix(p, h) {
+		return "~" + strings.TrimPrefix(p, h)
+	}
+	return p
+}
+
+func (m Model) modalView() string {
+	w := m.width - 8
+	if w > 90 {
+		w = 90
+	}
+	if w < 30 {
+		w = 30
+	}
+	box := stModal.Width(w)
+	switch m.modal {
+	case confirmModal:
+		a := m.confirm
+		lines := []string{stTitle.Render("Confirm"), ""}
+		if a.DstSHA == "" {
+			lines = append(lines, "Create branch "+stRepo.Render(a.To))
+		} else {
+			lines = append(lines, fmt.Sprintf("Fast-forward %s by %d commit(s)", stRepo.Render(a.To), a.Count))
+		}
+		lines = append(lines,
+			"",
+			"  from  "+a.From+"  "+stOK.Render(shortSHA(a.SrcSHA)),
+			"  to    "+a.To+"  "+stDim.Render(orNew(shortSHA(a.DstSHA)))+" → "+stOK.Render(shortSHA(a.SrcSHA)),
+		)
+		if a.Kind == core.LocalPush {
+			lines = append(lines, "", stDim.Render("Pushed from your local clone with your own git/SSH setup."))
+		}
+		lines = append(lines, "", "Proceed? "+stRepo.Render("[y/N]"))
+		return box.Render(strings.Join(lines, "\n"))
+	case chooseModal:
+		lines := []string{stTitle.Render("Which copy should be updated?"), ""}
+		for i, a := range m.choices {
+			lines = append(lines, fmt.Sprintf("  %d  %s", i+1, a.Summary()))
+		}
+		lines = append(lines, "", stDim.Render("press a number, any other key cancels"))
+		return box.Render(strings.Join(lines, "\n"))
+	case errorModal:
+		return box.BorderForeground(lipgloss.Color("9")).Render(stBad.Render("Error") + "\n\n" + m.errText + "\n\n" + stDim.Render("any key closes"))
+	}
+	return box.Render(helpText)
+}
+
+func orNew(s string) string {
+	if s == "" {
+		return "(new)"
+	}
+	return s
+}
+
+const helpText = `gam — keys
+
+  ↑/↓ k/j      move            pgup/pgdn  page
+  enter/→/l    open/close      ←/h        close / go to parent
+  /            filter          .          show archived & forks
+  r            refresh row     R          refresh everything
+  p            push branch to whichever side is behind (mirror or remote)
+  m            mark source branch; m on another branch fast-forwards it
+  esc          clear mark/filter            e  show error on row
+  q            quit
+
+Badges   ⇄ mirror   L local clone
+  ✓ in sync   ↑n this side ahead   ↓n other side ahead
+  ⚠a/b diverged (refused)   + missing there   — none
+  Dimmed badges have not been refreshed yet this session.
+
+gam only fast-forwards. It never force-pushes.
+
+any key closes`
+
+func homeDir() string {
+	h, _ := os.UserHomeDir()
+	return h
+}
+
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return one
+	}
+	return many
+}
